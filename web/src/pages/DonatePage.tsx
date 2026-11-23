@@ -6,6 +6,7 @@ import ElectricBorder from "@/components/ElectricBorder";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
+  cancelDonateQris,
   donateInfo,
   donateQris,
   donateStatus,
@@ -14,11 +15,6 @@ import {
 } from "@/lib/api";
 
 const SAWERIA = "https://saweria.co/ariharyanto";
-/// Plays once the bill settles. Audible autoplay only passes in browsers that
-/// count the donor's earlier click as a gesture (Chrome); Safari and Firefox
-/// fall back to a play button. `playsinline` keeps iOS from going fullscreen.
-const THANKS_VIDEO =
-  "https://www.youtube-nocookie.com/embed/j2Hs12PsiPI?rel=0&autoplay=1&playsinline=1";
 const FALLBACK_AMOUNTS = [10_000, 25_000, 50_000, 100_000];
 const POLL_MS = 3000;
 
@@ -85,12 +81,17 @@ export default function DonatePage() {
     } catch (error) {
       setState({
         kind: "error",
-        message: error instanceof Error ? error.message : "Gagal membuat QRIS",
+        message: error instanceof Error ? error.message : "Failed to create QRIS",
       });
     }
   }, [amount]);
 
-  const close = useCallback(() => setState({ kind: "idle" }), []);
+  const close = useCallback(() => {
+    if (state.kind === "bill" && !state.paid) {
+      void cancelDonateQris(state.bill.qris_id).catch(() => {});
+    }
+    setState({ kind: "idle" });
+  }, [state]);
 
   // Esc closes the dialog, like any other overlay.
   useEffect(() => {
@@ -145,7 +146,7 @@ export default function DonatePage() {
               </div>
 
               <label className="mt-4 flex max-w-[220px] flex-col gap-1.5 text-[13px] text-muted-foreground">
-                Nominal lain
+                Custom amount
                 <input
                   type="number"
                   inputMode="numeric"
@@ -164,7 +165,7 @@ export default function DonatePage() {
                 disabled={state.kind === "creating"}
                 onClick={create}
               >
-                {state.kind === "creating" ? "Membuat QR…" : "Buat QRIS →"}
+                {state.kind === "creating" ? "Creating QR…" : "Create QRIS →"}
               </Button>
 
               {state.kind === "error" && (
@@ -234,7 +235,7 @@ function QrisDialog({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Donasi diterima"
+        aria-label="Donation received"
         className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-background/95 p-4 backdrop-blur-sm"
         onClick={onClose}
       >
@@ -244,51 +245,54 @@ function QrisDialog({
           className="animate-celebrate w-full max-w-[680px]"
           onClick={(event) => event.stopPropagation()}
         >
-          <ElectricBorder
-            color="#ccf05b"
-            glowColor="#ccf05b"
-            speed={1}
-            chaos={0.5}
-            spread={0.6}
-            strands={3}
-            thickness={1.5}
-            borderRadius={24}
-            className="w-full"
-          >
-            <div className="flex flex-col items-center gap-4 rounded-[24px] bg-background/85 px-6 py-8 text-center">
-              <span className="text-[12px] font-semibold tracking-[0.35em] text-primary uppercase">
-                Donasi diterima
-              </span>
+          <div className="flex flex-col items-center gap-4 rounded-[24px] bg-background/85 px-6 py-8 text-center">
+            <span className="text-[12px] font-semibold tracking-[0.35em] text-primary uppercase">
+              Donation received
+            </span>
 
-              <h2 className="text-[clamp(2rem,8vw,4rem)] leading-[0.95] font-bold tracking-[-0.04em] text-primary drop-shadow-[0_0_28px_rgba(204,240,91,0.35)]">
-                TERIMA KASIH!
-              </h2>
+            <h2 className="text-[clamp(2rem,8vw,4rem)] leading-[0.95] font-bold tracking-[-0.04em] text-primary drop-shadow-[0_0_28px_rgba(204,240,91,0.35)]">
+              THANK YOU!
+            </h2>
 
-              <p className="m-0 max-w-[52ch] text-[15px] text-foreground/80">
-                {rupiah(bill.amount)} sudah masuk. Server tetap hidup dan bebas
-                iklan karena kamu.
-              </p>
+            <p className="m-0 max-w-[52ch] text-[15px] text-foreground/80">
+              Your donation of {rupiah(bill.amount)} has arrived. You help keep
+              this server running and ad-free.
+            </p>
 
-              <div className="mt-1 aspect-video w-full max-w-[640px] border border-primary/40 bg-black shadow-[0_0_80px_-20px_var(--primary)]">
-                <iframe
-                  src={THANKS_VIDEO}
-                  title="Terima kasih"
-                  allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-                  allowFullScreen
-                  referrerPolicy="strict-origin-when-cross-origin"
+            <ElectricBorder
+              color="#ccf05b"
+              glowColor="#ccf05b"
+              speed={1}
+              chaos={0.5}
+              spread={0.6}
+              strands={3}
+              thickness={1.5}
+              borderRadius={0}
+              className="mt-1 w-full max-w-[640px]"
+            >
+              <div className="aspect-video border border-primary/40 bg-black shadow-[0_0_80px_-20px_var(--primary)]">
+                <video
+                  src="/videos/thanks.mp4"
+                  aria-label="Donation thank-you video"
+                  autoPlay
+                  controls
+                  playsInline
+                  preload="none"
                   className="h-full w-full"
-                />
+                >
+                  Your browser does not support video. Thank you for your donation!
+                </video>
               </div>
+            </ElectricBorder>
 
-              <span className="text-[12px] text-muted-foreground">
-                {bill.trx_id}
-              </span>
+            <span className="text-[12px] text-muted-foreground">
+              {bill.trx_id}
+            </span>
 
-              <Button className="px-8 font-semibold" onClick={onClose}>
-                Tutup
-              </Button>
-            </div>
-          </ElectricBorder>
+            <Button className="px-8 font-semibold" onClick={onClose}>
+              Close
+            </Button>
+          </div>
         </div>
       </div>
     );
@@ -298,7 +302,7 @@ function QrisDialog({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Pembayaran QRIS"
+      aria-label="QRIS payment"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
       onClick={onClose}
     >
@@ -308,10 +312,10 @@ function QrisDialog({
       >
         <div className="flex flex-col items-center gap-3">
           <h2 className="text-[20px] leading-tight font-bold tracking-[-0.01em]">
-            Scan untuk bayar
+            Scan to pay
           </h2>
           <p className="m-0 text-[14px] text-muted-foreground">
-            Buka m-banking atau e-wallet, lalu pindai kode di bawah.
+            Open your banking or e-wallet app and scan the code below.
           </p>
 
           <div className="mt-1 bg-white p-3">
@@ -326,7 +330,7 @@ function QrisDialog({
 
           <div className="w-full pt-1 text-center">
             <span className="block text-[13px] text-muted-foreground">
-              Total yang harus dibayar
+              Total to pay
             </span>
             <span className="block text-[26px] font-bold tracking-[-0.01em]">
               {rupiah(bill.amount)}
@@ -335,16 +339,15 @@ function QrisDialog({
 
           {unique > 0 && (
             <p className="m-0 w-full border border-border bg-muted/40 px-3 py-2 text-left text-[13px] leading-relaxed text-muted-foreground">
-              Nominalnya sengaja berbeda {rupiah(unique)} dari{" "}
-              {rupiah(bill.base_amount)}. Itu <strong>kode unik</strong> yang
-              dipakai sistem untuk mencocokkan pembayaranmu secara otomatis —
-              bukan biaya tambahan, dan ikut terbayar sebagai donasi. Bayar
-              sesuai nominal di atas, jangan dibulatkan.
+              The total includes a <strong>unique code</strong> of{" "}
+              {rupiah(unique)} added to {rupiah(bill.base_amount)} to match your
+              payment automatically. It is part of your donation, not a separate
+              fee. Pay the exact total above; do not round it.
             </p>
           )}
 
           <span className="text-[12px] text-muted-foreground">
-            {bill.trx_id} · menunggu pembayaran
+            {bill.trx_id} · awaiting payment
           </span>
 
           <Button
@@ -352,7 +355,7 @@ function QrisDialog({
             className="mt-1 w-full px-6 font-semibold"
             onClick={onClose}
           >
-            Batal
+            Cancel
           </Button>
         </div>
       </div>

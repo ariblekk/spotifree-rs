@@ -61,6 +61,9 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- QRIS donations now use the gateway's structured `POST /v1/payments` contract
+  (`order`, `payment`, invoice number, due date), send required `Client-Id`,
+  display its final unique-code amount, and cancel abandoned pending bills.
 - `Session` is shared and serves requests concurrently (token and discovery are
   synchronized internally; no global mutex).
 - Web-player build is discovered at startup and refreshed every 30 minutes in the

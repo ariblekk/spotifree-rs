@@ -82,16 +82,16 @@ const MAX_CACHE_ENTRIES: usize = 512;
 struct Config {
     /// Empty means "accept any origin" (origin check bypassed).
     allowed_origins: Vec<String>,
-    /// QRIS payment gateway (`QRIS_BASE_URL` + `QRIS_API_KEY`). `None` hides the
-    /// donate QRIS card: without a key the gateway answers `401` anyway.
+    /// QRIS payment gateway credentials. `None` hides the donate QRIS card.
     qris: Option<Qris>,
 }
 
-/// Server-side QRIS gateway credentials. The `gopay_live_...` key stays here —
-/// it must never reach the browser bundle.
+/// Server-side QRIS gateway credentials. Merchant ID and secret stay here; they
+/// must never reach the browser bundle.
 #[derive(Clone)]
 struct Qris {
     base: String,
+    client_id: String,
     key: String,
 }
 
@@ -110,11 +110,17 @@ impl Config {
 
         let qris = match (
             std::env::var("QRIS_BASE_URL"),
+            std::env::var("QRIS_CLIENT_ID"),
             std::env::var("QRIS_API_KEY"),
         ) {
-            (Ok(base), Ok(key)) if !base.trim().is_empty() && !key.trim().is_empty() => {
+            (Ok(base), Ok(client_id), Ok(key))
+                if !base.trim().is_empty()
+                    && !client_id.trim().is_empty()
+                    && !key.trim().is_empty() =>
+            {
                 Some(Qris {
                     base: base.trim().trim_end_matches('/').to_string(),
+                    client_id: client_id.trim().to_string(),
                     key: key.trim().to_string(),
                 })
             }
@@ -460,6 +466,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/donate", get(donate_info))
         .route("/v1/donate/qris", post(donate_qris))
         .route("/v1/donate/qris/{id}", get(donate_status))
+        .route("/v1/donate/qris/{id}/cancel", post(donate_cancel))
         .route("/v1/donate/webhook", post(donate_webhook))
         .route("/healthz", get(health))
         // Pre-Vite URLs, still linked from bookmarks and notes.
@@ -878,14 +885,12 @@ async fn donate_qris(
         );
     }
 
-    let payload = serde_json::json!({
-        "amount": amount,
-        "unique": true,
-        "trx_id": format!("DONATE-{}", now_millis()),
-    });
+    let invoice = format!("DONATE-{}", now_millis());
+    let payload = donate_payload(amount, &invoice);
 
     let answer = PAYMENTS
-        .post(format!("{}/create-qris", gateway.base))
+        .post(format!("{}/v1/payments", gateway.base))
+        .header("Client-Id", &gateway.client_id)
         .header("x-api-key", &gateway.key)
         .json(&payload)
         .send()
@@ -897,7 +902,7 @@ async fn donate_qris(
 
     if !answer.status().is_success() {
         let status = answer.status();
-        eprintln!("create-qris failed: {status}");
+        eprintln!("create payment failed: {status}");
         return deny(StatusCode::BAD_GATEWAY, "payment gateway rejected the bill");
     }
 
@@ -922,7 +927,7 @@ async fn donate_qris(
             .into_response()
         }
         Err(error) => {
-            eprintln!("create-qris answer was not JSON: {error}");
+            eprintln!("create payment answer was not JSON: {error}");
             deny(StatusCode::BAD_GATEWAY, "payment gateway sent an odd answer")
         }
     }
@@ -937,8 +942,7 @@ async fn donate_status(
         return deny(StatusCode::SERVICE_UNAVAILABLE, "QRIS is not configured");
     };
 
-    // Gateway ids look like `1731751234567_abc123`.
-    if id.is_empty() || id.len() > MAX_ID_LEN || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+    if !valid_payment_id(&id) {
         return deny(StatusCode::BAD_REQUEST, "invalid payment id");
     }
 
@@ -956,7 +960,7 @@ async fn donate_status(
     }
 
     let answer = PAYMENTS
-        .get(format!("{}/api/qr-status/{id}", gateway.base))
+        .get(format!("{}/v1/payments/{id}/status", gateway.base))
         .send()
         .await;
 
@@ -990,6 +994,72 @@ fn now_millis() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or_default()
+}
+
+fn donate_payload(amount: u64, invoice: &str) -> serde_json::Value {
+    serde_json::json!({
+        "order": {
+            "amount": amount,
+            "invoice_number": invoice,
+            "line_items": [{
+                "name": "Donasi spotifree-rs",
+                "price": amount,
+                "quantity": 1,
+                "sku": "DONATE"
+            }]
+        },
+        "payment": {
+            "payment_due_date": 60
+        },
+        "customer": {
+            "id": "spotifree-donor",
+            "name": "Anonymous donor"
+        }
+    })
+}
+
+/// Release a pending bill immediately instead of keeping its unique amount slot
+/// occupied until expiry. Paid or already-expired bills are safe no-ops here.
+async fn donate_cancel(
+    State(state): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(gateway) = state.config.qris.as_ref() else {
+        return deny(StatusCode::SERVICE_UNAVAILABLE, "QRIS is not configured");
+    };
+
+    if !valid_payment_id(&id) {
+        return deny(StatusCode::BAD_REQUEST, "invalid payment id");
+    }
+
+    let answer = PAYMENTS
+        .post(format!("{}/v1/payments/{id}/cancel", gateway.base))
+        .header("Client-Id", &gateway.client_id)
+        .header("x-api-key", &gateway.key)
+        .send()
+        .await;
+
+    match answer {
+        Ok(answer) if answer.status().is_success() => {
+            Json(serde_json::json!({ "cancelled": true })).into_response()
+        }
+        Ok(answer) => {
+            eprintln!("cancel payment failed: {}", answer.status());
+            deny(
+                StatusCode::BAD_GATEWAY,
+                "payment gateway rejected the cancellation",
+            )
+        }
+        Err(_) => deny(StatusCode::BAD_GATEWAY, "payment gateway unreachable"),
+    }
+}
+
+fn valid_payment_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
 }
 
 /// Webhooks older than this are refused, so a captured request cannot be
@@ -1935,6 +2005,7 @@ mod tests {
         assert!(reject_unknown_api("/v1/donate").is_none());
         assert!(reject_unknown_api("/v1/donate/qris").is_none());
         assert!(reject_unknown_api("/v1/donate/qris/123_abc").is_none());
+        assert!(reject_unknown_api("/v1/donate/qris/123_abc/cancel").is_none());
         assert!(reject_unknown_api("/v1/donate/webhook").is_none());
         assert!(reject_unknown_api("/v1/donate/other").is_some());
         assert!(reject_unknown_api("/v1/me").is_none());
@@ -1949,6 +2020,37 @@ mod tests {
         assert!(reject_unknown_api("/v1/artist/abc/discography").is_none());
         assert!(reject_unknown_api("/v1/album/abc").is_none());
         assert!(reject_unknown_api("/detail").is_none());
+    }
+
+    #[test]
+    fn payment_ids_allow_gateway_and_invoice_formats() {
+        assert!(valid_payment_id("a8f9k2m4p7x1c5v9"));
+        assert!(valid_payment_id("1731751234567_abc123"));
+        assert!(valid_payment_id("DONATE-1731751234567"));
+        assert!(!valid_payment_id(""));
+        assert!(!valid_payment_id("../DONATE-1"));
+    }
+
+    #[test]
+    fn donation_payload_matches_gateway_contract() {
+        let payload = donate_payload(25_000, "DONATE-1");
+        assert_eq!(
+            payload.pointer("/order/amount").and_then(|value| value.as_u64()),
+            Some(25_000)
+        );
+        assert_eq!(
+            payload
+                .pointer("/order/invoice_number")
+                .and_then(|value| value.as_str()),
+            Some("DONATE-1")
+        );
+        assert_eq!(
+            payload
+                .pointer("/payment/payment_due_date")
+                .and_then(|value| value.as_u64()),
+            Some(60)
+        );
+        assert!(payload.get("amount").is_none());
     }
 
     #[test]

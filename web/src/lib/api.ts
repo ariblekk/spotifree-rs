@@ -353,6 +353,15 @@ export function donateStatus(id: string, signal?: AbortSignal) {
   );
 }
 
+/// Release a pending bill's unique amount slot when checkout is abandoned.
+export async function cancelDonateQris(id: string): Promise<void> {
+  const response = await fetch(
+    apiUrl(`/v1/donate/qris/${encodeURIComponent(id)}/cancel`),
+    { method: "POST", keepalive: true },
+  );
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+}
+
 export interface LyricsHints {
   title: string;
   artist: string;

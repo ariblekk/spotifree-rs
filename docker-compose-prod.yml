@@ -28,6 +28,9 @@ services:
       # (Dokploy) drop exported shell variables, and an empty value here means
       # "any origin", so a silent miss quietly widens access.
       ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-}
+      QRIS_BASE_URL: ${QRIS_BASE_URL:-https://qris.blek.my.id}
+      QRIS_CLIENT_ID: ${QRIS_CLIENT_ID:-}
+      QRIS_API_KEY: ${QRIS_API_KEY:-}
     # Loopback by default; set BIND_HOST=0.0.0.0 to expose directly. Behind a
     # Cloudflare Tunnel drop this block and rely on `expose`.
     ports:

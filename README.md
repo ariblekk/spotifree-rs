@@ -106,8 +106,9 @@ all-in-one image and the Vite dev proxy both need.
 | `GET /v1/me/tracks?limit=<1-50>&offset=<n>` | authenticated user's Liked Songs (`total`, `items` with `added_at`) |
 | `GET /v1/me/top?range=<short\|medium\|long>&type=<tracks\|artists>` | authenticated user's top tracks and/or top artists (also `/v1/me/top/tracks`, `/v1/me/top/artists`) |
 | `GET /v1/donate` | `{ qris, amounts, max }` — whether QRIS is configured, plus presets |
-| `POST /v1/donate/qris` `{"amount":25000}` | dynamic QRIS bill: `qris_id`, `amount`, `qris_code`, `expires_at` |
+| `POST /v1/donate/qris` `{"amount":25000}` | dynamic QRIS bill: `qris_id`, final `amount` including unique code, `qris_code`, `expires_at` |
 | `GET /v1/donate/qris/{id}` | `{ paid, status }` for polling a bill |
+| `POST /v1/donate/qris/{id}/cancel` | cancel a pending bill and release its unique amount slot |
 | `POST /v1/donate/webhook` | gateway callback (`payment.settled`), HMAC-SHA256 verified |
 | `GET /healthz` | `warm`, `hashes`, `token_valid`, `uptime_secs`, `cache_bytes`, cache counters; `503` until warm |
 | `GET /`, `/docs`, `/charts`, `/donate`, `/detail?...` | SPA pages |
@@ -133,8 +134,9 @@ on a private network.
 | `ALLOWED_ORIGIN` | unset = any | Comma-separated UI origins allowed to call the API cross-site (also enables CORS + preflight) |
 | `BIND` | `0.0.0.0` | Listen address; use `127.0.0.1` for local-only |
 | `FRONTEND_DIR` | `web/dist` | Directory holding the built frontend (unused when it is not present) |
-| `QRIS_BASE_URL` | unset | Payment gateway base URL, e.g. `https://qris.blek.my.id`. Enables the QRIS card on `/donate` |
-| `QRIS_API_KEY` | unset | Gateway application key (`gopay_live_...`). Server-side only — it never reaches the browser, and doubles as the webhook HMAC secret |
+| `QRIS_BASE_URL` | unset | Payment gateway base URL, e.g. `https://qris.blek.my.id` |
+| `QRIS_CLIENT_ID` | unset | Gateway Merchant ID (`MCH-...`); required together with `QRIS_API_KEY` |
+| `QRIS_API_KEY` | unset | Gateway secret (`sk_live_...`). Used server-side for direct API auth and webhook HMAC; never reaches the browser |
 | `SP_DC` / `SPOTIFY_ACCESS_TOKEN` | unset | Optional default user credential for `/v1/me*` on a single-user self-hosted instance when the request omits auth headers |
 
 Every response gets `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy:
