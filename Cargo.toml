@@ -2,6 +2,7 @@
 name = "spotifree-rs"
 version = "0.1.0"
 edition = "2024"
+default-run = "spotifree-rs"
 description = "Unofficial Spotify Web Player client without the official API"
 license = "MIT"
 

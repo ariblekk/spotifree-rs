@@ -18,7 +18,7 @@ const navLink = ({ isActive }: { isActive: boolean }) =>
 function Topbar() {
   return (
     <header className="sticky top-0 z-40 bg-primary text-primary-foreground">
-      <div className="mx-auto flex h-13 max-w-[1400px] items-center justify-between gap-3 px-6 max-sm:px-4 max-[400px]:gap-2">
+      <div className="mx-auto flex min-h-13 max-w-[1400px] flex-wrap items-center justify-between gap-3 px-6 py-3 max-sm:px-4 max-[400px]:gap-2">
         <Link
           to="/"
           className="text-[17px] font-bold tracking-[-0.01em] text-primary-foreground no-underline hover:no-underline"

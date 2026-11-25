@@ -7,7 +7,7 @@ pub use error::{Error, Result};
 pub use lyrics::{Lyrics, Provider, TrackExtras, TrackHints};
 pub use models::{
     Album, Artist, BrowseCategory, Chart, ChartEntry, Charts, GenreItem, GenrePage, GenreSection,
-    Playlist, SavedTrack, SearchResults, Track, UserPlaylists, UserProfile, UserTop, UserTracks,
+    Playlist, SearchResults, Track,
     market_of, relabel,
 };
-pub use session::{AccessToken, GLOBAL_HUB, Session, UserAuth};
+pub use session::{AccessToken, GLOBAL_HUB, Session};
