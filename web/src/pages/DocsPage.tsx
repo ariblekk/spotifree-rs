@@ -557,7 +557,7 @@ export default function DocsPage() {
           <a href="#account-library">playlists and history</a>, or{" "}
           <a href="#account-devices">devices and playback handoff</a>.
           Send JSON bodies with <code>Content-Type: application/json</code> (maximum
-          128 KiB). All timestamps are Unix seconds; duration and playback position
+          128 KiB; 2 MiB for raw image uploads on <code>/v1/me/avatar</code>). All timestamps are Unix seconds; duration and playback position
           are milliseconds. Lists use <code>limit=1..100</code> (default 20) and{" "}
           <code>offset=0..100000</code>, returning <code>items</code>,{" "}
           <code>limit</code>, and <code>offset</code>. Stop paging when fewer than
@@ -591,20 +591,45 @@ export default function DocsPage() {
           paused, ownership cleared, and the revision incremented. Returns <code>{'{"ok":true}'}</code>.
         </Endpoint>
         <Endpoint path="/v1/me">
-          Local profile: <code>id</code>, <code>username</code>, <code>name</code>, <code>created_at</code>.
-          This is not your Spotify profile. Old accounts default their name to username.
+          Local profile: <code>id</code>, <code>username</code>, <code>name</code>,{" "}
+          <code>avatar_url</code>, <code>avatar_seed</code>, <code>created_at</code>.
+          This is not your Spotify profile. Old accounts default their name to username and avatar fields to <code>null</code>.
         </Endpoint>
         <Endpoint method="PATCH" path="/v1/me">
-          Save your display name and return the updated profile. Does not change your login
-          username. Name supports Unicode, must be nonblank, at most 100 UTF-8 bytes,
-          and cannot contain control characters. Leading/trailing whitespace is trimmed.
-          <Code>{'{"name":"Ari Haryanto"}'}</Code>
+          Update any subset of display <code>name</code> (1–100 UTF-8 bytes, trimmed),{" "}
+          <code>avatar_url</code> (HTTPS URL up to 2048 bytes, or <code>null</code> to clear),
+          and <code>avatar_seed</code> (1–100 bytes trimmed, or <code>null</code> to clear).
+          At least one field is required; login username never changes.
+          <Code>{JSON.stringify({ name: "Ari Haryanto", avatar_url: "https://s3.example.com/spotifree-avatars/avatars/u/img.png", avatar_seed: "ari-42" }, null, 2)}</Code>
+        </Endpoint>
+        <Endpoint method="PUT" path="/v1/me/avatar">
+          Upload a raw PNG, JPEG, or WebP image body (magic-byte verified, max 2 MiB; also accepts <code>POST</code>)
+          to your self-hosted MinIO bucket (<code>MINIO_ENDPOINT</code>, <code>MINIO_BUCKET</code>,{" "}
+          <code>MINIO_ACCESS_KEY</code>, <code>MINIO_SECRET_KEY</code>, optional <code>MINIO_PUBLIC_URL</code>).
+          Updates <code>avatar_url</code>, deletes the previous managed object, and returns the updated profile.
+          Returns <code>503</code> when MinIO is not configured.
+          <Code>{`curl -X PUT "${BASE}/v1/me/avatar" \\\n  -H 'Authorization: Bearer <local-token>' \\\n  --data-binary @avatar.png`}</Code>
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me/avatar">
+          Clears <code>avatar_url</code>, deletes the managed MinIO object if present, and returns the updated profile.
+        </Endpoint>
+        <Endpoint method="PATCH" path="/v1/me/password">
+          Change password. Verifies <code>current_password</code>, requires <code>new_password</code> (12–128 bytes),
+          and revokes other device sessions by default (<code>revoke_other_sessions</code> defaults to <code>true</code>).
+          <Code>{JSON.stringify({ current_password: "old-long-password", new_password: "new-long-password", revoke_other_sessions: true }, null, 2)}</Code>
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me">
+          Permanently delete the authenticated account, cascading all sessions, playlists, history, library items,
+          playback state, and cleaning up any managed MinIO avatar. Requires current password confirmation.
+          <Code>{'{"password":"current-long-password"}'}</Code>
         </Endpoint>
 
         <h3 id="account-library" className="mt-7 mb-3 scroll-mt-20 text-lg font-bold">Playlists and listening history</h3>
         <p className="mb-3 text-[15px] text-foreground/80">
           Track metadata uses the public search model. The backend constructs the
-          Spotify URI from the 22-character track ID. <code>album</code>,{" "}
+          Spotify URI from the 22-character track ID (<code>source: "spotify"</code>, default).
+          YouTube Music tracks use <code>source: "youtube"</code> with an 11-character
+          video ID; all track storage endpoints and queues support both. <code>album</code>,{" "}
           <code>image</code>, and <code>duration_ms</code> may be omitted/null. Images
           must use HTTPS; the backend never fetches them. Names are plain text.
           Snapshots are validated, not verified against or refreshed from Spotify.
@@ -623,7 +648,11 @@ export default function DocsPage() {
           and <code>offset</code>. Each item has <code>track</code> metadata and <code>added_at</code>.
         </Endpoint>
         <Endpoint method="PATCH" path="/v1/me/playlists/{id}">
-          Rename an owned playlist. Body: <code>{'{"name":"New name"}'}</code>.
+          Edit owned playlist metadata. All fields are optional, at least one required:
+          <Code>{JSON.stringify({name:"New name",description:"My collection",image:"https://example.com/cover.jpg"}, null, 2)}</Code>
+          Create accepts these fields too (name required). Description: up to 2000 bytes,
+          no control characters. Image: HTTPS URL, up to 2048 bytes; null clears it.
+          Covers are stored URLs, not uploaded files. List/detail responses include both.
         </Endpoint>
         <Endpoint method="DELETE" path="/v1/me/playlists/{id}">
           Deletes the owned playlist and all its track entries.
@@ -636,9 +665,19 @@ export default function DocsPage() {
           Removes the track from the owned playlist. Mutations return <code>{'{"ok":true}'}</code>
           unless another response is documented. Missing or other users’ playlists return <code>404</code>.
         </Endpoint>
+        <Endpoint method="PUT" path="/v1/me/playlists/{id}/tracks/reorder">
+          Move a contiguous range atomically. Zero-based indices; insert_before is
+          measured in the original list (list length means append). range_length defaults to 1.
+          <Code>{'{"range_start":0,"range_length":1,"insert_before":3}'}</Code>
+          This moves the first track after the original third track. GET detail returns
+          items in saved order with position. Existing playlists preserve their old order.
+          Concurrent reorder requests are serialized; last committed request wins.
+        </Endpoint>
         <Endpoint path="/v1/me/history?limit=20&offset=0">
-          Paginated events, newest first. Each item contains <code>event_id</code>,{" "}
-          <code>track</code>, and <code>played_at</code>.
+          Paginated events, newest first. Returns <code>items</code> (each with{" "}
+          <code>event_id</code>, <code>track</code>, and <code>played_at</code>),{" "}
+          <code>total</code> (O(1) maintained total count across all pages),{" "}
+          <code>limit</code>, and <code>offset</code>.
         </Endpoint>
         <Endpoint method="POST" path="/v1/me/history">
           Record once per listening event, not every player tick. Generate a unique
@@ -651,11 +690,49 @@ export default function DocsPage() {
           Clears all listening history for the authenticated account.
         </Endpoint>
 
+        <h3 className="mt-7 mb-3 text-lg font-bold">Favorites, saved albums, and statistics</h3>
+        <Endpoint path="/v1/me/tracks?limit=20&offset=0">
+          Paginated favorites: items with track and added_at. Local to Spotifree, not Spotify likes.
+        </Endpoint>
+        <Endpoint method="PUT" path="/v1/me/tracks">
+          Upsert a favorite; preserves original added time.
+          <Code>{JSON.stringify({track:ACCOUNT_TRACK},null,2)}</Code>
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me/tracks">
+          Remove a favorite: <code>{'{"id":"23NgAzXBCwZdtwBn5hQzD5"}'}</code>.
+        </Endpoint>
+        <Endpoint path="/v1/me/albums?limit=20&offset=0">
+          Paginated saved albums: items with album and added_at.
+        </Endpoint>
+        <Endpoint method="PUT" path="/v1/me/albums">
+          Save an album snapshot. Requires a 22-character Spotify album ID, name,
+          and nonempty artist name array; image may be omitted/null or an HTTPS URL.
+          <Code>{JSON.stringify({album:{id:"4aawyAB9vmqN3uQ7FjRGTy",name:"Album",artists:["Artist"],image:null}},null,2)}</Code>
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me/albums">
+          Remove a saved album: <code>{'{"id":"4aawyAB9vmqN3uQ7FjRGTy"}'}</code>.
+        </Endpoint>
+        <Endpoint path="/v1/me/stats?limit=20&offset=0">
+          Returns total_plays, top_tracks (track, play_count, last_played), top_artists
+          (name, play_count), limit, offset. Counts unique history events across devices;
+          clearing history clears stats. Artists group by exact snapshot name, not a canonical
+          Spotify ID, and count once per credited artist per event. Spotify and YouTube IDs
+          remain distinct. Both top lists use the requested pagination.
+        </Endpoint>
+
         <h3 id="account-devices" className="mt-7 mb-3 scroll-mt-20 text-lg font-bold">Devices and playback handoff</h3>
         <Endpoint path="/v1/me/devices?limit=20&offset=0">
           Lists this account’s unexpired device sessions: <code>id</code>, <code>name</code>,{" "}
           <code>last_seen</code>, <code>online</code>. Any authenticated request heartbeats
           the requesting device; online means seen in the last 60 seconds.
+        </Endpoint>
+        <Endpoint method="PATCH" path="/v1/me/devices/{id}">
+          Rename an owned session: <code>{'{"name":"My PC"}'}</code> (1–80 bytes).
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me/devices/{id}">
+          Revoke an owned session, its token, streams, and pending commands. If active,
+          pause playback state and clear ownership. You may revoke your current session.
+          Another account’s session returns 404.
         </Endpoint>
         <Endpoint path="/v1/me/player">
           Returns the saved snapshot, active device, revision, update time, and server time.
@@ -668,6 +745,8 @@ export default function DocsPage() {
           <code> track</code>, <code>youtube_id</code> (11 characters),{" "}
           <code>position_ms</code> (0–86400000), <code>playing</code> (boolean), and{" "}
           <code>queue</code> (up to 100 track snapshots). The client resolves queued tracks to YouTube videos.
+          Optional volume (0–1), shuffle (boolean), repeat (off/track/context) default
+          to 1, false, off; send them on later writes to preserve custom settings.
           <Code>{JSON.stringify(ACCOUNT_PLAYER, null, 2)}</Code>
           Returns a fresh player snapshot with incremented revision. Only the active
           device may write state. Stale revisions or writes from another device return{" "}
@@ -679,16 +758,59 @@ export default function DocsPage() {
           Returns a fresh snapshot with incremented revision.
           <Code>{ACCOUNT_HANDOFF}</Code>
         </Endpoint>
+        <Endpoint path="/v1/me/events">
+          Authenticated SSE stream. Use fetch streaming with Authorization, not native
+          EventSource (cannot send bearer headers). Never put tokens in URLs. Disable
+          reverse-proxy buffering/compression for text/event-stream.
+          <Code>{`curl -N "${BASE}/v1/me/events" -H 'Authorization: Bearer <local-token>'`}</Code>
+          Events: sync (initial/reconnect/overflow), change (account mutation), heartbeat
+          (15s), revoked (session invalid, then close), retry (storage busy, then close).
+          Data contains user_id, player snapshot, and pending commands for this device.
+          Change is an invalidation signal: refetch library/profile/devices as needed.
+          Streams are isolated by account. Reconnect with backoff and refetch collections;
+          no Last-Event-ID replay. Initial sync always contains authoritative player and
+          unacknowledged commands. Maximum 256 streams per process.
+        </Endpoint>
+        <Endpoint method="POST" path="/v1/me/player/commands">
+          Send a remote action to the online active device in this account. Latest
+          playback revision required. Returns id, device_id, revision; enqueuing does
+          not change the player snapshot or revision. A retry creates a new command.
+          <Code>{'{"revision":1,"type":"next"}'}</Code>
+          <Table>
+            <TableHeader><TableRow><Th>Type</Th><Th>Value</Th></TableRow></TableHeader>
+            <TableBody>
+              <TableRow><TdMono>play / pause / next / previous</TdMono><Td>None required</Td></TableRow>
+              <TableRow><TdMono>seek</TdMono><Td>Milliseconds, 0–86400000</Td></TableRow>
+              <TableRow><TdMono>volume</TdMono><Td>Number, 0–1</Td></TableRow>
+              <TableRow><TdMono>shuffle</TdMono><Td>Boolean</Td></TableRow>
+              <TableRow><TdMono>repeat</TdMono><Td>off / track / context</Td></TableRow>
+            </TableBody>
+          </Table>
+          Commands expire after 60s, maximum 50 pending/account. Handoff clears commands.
+        </Endpoint>
+        <Endpoint path="/v1/me/player/commands?limit=20&offset=0">
+          FIFO commands for this session only while it owns playback. Also delivered
+          in SSE. Items: id, command (type/value), revision, created_at.
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me/player/commands/{id}">
+          Target device acknowledges after execution and publishing actual state via
+          PUT /v1/me/player. Only the target can acknowledge. Execute serially and
+          deduplicate command IDs (persist processed IDs across reconnects). Check
+          ownership before execution; revision is enqueue-time state, so a batch can
+          share one revision. Fetch latest state before publishing; stop on lost ownership.
+          Delivery is at-least-once until ack/expiry, not exactly-once audio execution.
+        </Endpoint>
         <ol className="my-4 flex list-decimal flex-col gap-2 pl-6 text-[15px] text-foreground/80">
-          <li>Login on phone and PC with separate device sessions. Poll player state every 3–5 seconds while the player is open, and on tab focus.</li>
+          <li>Login on phone and PC with separate device sessions. Subscribe to SSE while the player is open; fallback to polling every 3–5 seconds and on tab focus.</li>
           <li>Phone pauses locally, saves its exact position, then transfers using the returned revision and PC’s device ID.</li>
           <li>PC observes ownership, loads/seeks YouTube, and resumes if <code>state.playing</code> is true. Browser autoplay may require a user gesture.</li>
           <li>Clients must pause when ownership changes or the network fails. Stop or slow polling when not using the player.</li>
         </ol>
         <Note title="Not a server-side audio player.">
-          The server does not advance position, stream audio, or send YouTube commands.
-          Polling introduces handoff delay; gapless playback is not guaranteed. Client
-          login/library UI, player polling, and YouTube integration still need implementing.
+          The server stores state and queues remote actions but does not advance position,
+          stream audio, or execute YouTube commands. Client login/library UI, SSE/command
+          consumption, and YouTube integration still need implementing. Network delay and
+          autoplay rules mean gapless playback is not guaranteed.
         </Note>
         <p className="text-sm text-muted-foreground">
           Storage: <code>DATABASE_PATH</code> defaults to <code>data/spotifree.db</code>;

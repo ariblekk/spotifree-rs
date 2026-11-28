@@ -22,10 +22,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "accounts/library.rs"]
+mod library;
+#[path = "accounts/live.rs"]
+mod live;
+#[path = "accounts/minio.rs"]
+mod minio;
+
 pub struct Store {
     db: Mutex<Connection>,
     jobs: Arc<tokio::sync::Semaphore>,
     auth_attempts: Mutex<Vec<Instant>>,
+    events: tokio::sync::broadcast::Sender<String>,
+    streams: Arc<tokio::sync::Semaphore>,
+    minio: Option<minio::Minio>,
 }
 
 type ApiResult = Result<Value, ApiError>;
@@ -111,29 +121,57 @@ impl Store {
                 device_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
                 revision INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL);")?;
         let tx = db.transaction()?;
-        let has_name: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name='name')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_name {
-            tx.execute_batch("ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''; UPDATE users SET name=username;")?;
+        for (column, definition) in [
+            ("name", "TEXT NOT NULL DEFAULT ''"),
+            ("avatar_url", "TEXT"),
+            ("avatar_seed", "TEXT"),
+            ("avatar_key", "TEXT"),
+            ("history_count", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name=?)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE users ADD COLUMN {column} {definition};"
+                ))?;
+                if column == "name" {
+                    tx.execute_batch("UPDATE users SET name=username;")?;
+                } else if column == "history_count" {
+                    tx.execute_batch(
+                        "UPDATE users SET history_count=(SELECT count(*) FROM history WHERE user_id=users.id);",
+                    )?;
+                }
+            }
         }
+        library::migrate(&tx)?;
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
             jobs: Arc::new(tokio::sync::Semaphore::new(4)),
             auth_attempts: Mutex::new(Vec::new()),
+            events: tokio::sync::broadcast::channel(256).0,
+            streams: Arc::new(tokio::sync::Semaphore::new(256)),
+            minio: minio::Minio::from_env(),
         })
+    }
+
+    #[cfg(test)]
+    fn with_minio(mut self, minio: Option<minio::Minio>) -> Self {
+        self.minio = minio;
+        self
     }
 }
 
 pub fn router<S: Clone + Send + Sync + 'static>(store: Arc<Store>) -> Router<S> {
-    Router::new()
+    let json_routes = Router::new()
         .route("/v1/auth/register", post(handle))
         .route("/v1/auth/login", post(handle))
         .route("/v1/auth/logout", post(handle))
-        .route("/v1/me", get(handle).patch(handle))
+        .route("/v1/me", get(handle).patch(handle).delete(handle))
+        .route("/v1/me/password", axum::routing::patch(handle))
         .route("/v1/me/playlists", get(handle).post(handle))
         .route(
             "/v1/me/playlists/{id}",
@@ -148,8 +186,27 @@ pub fn router<S: Clone + Send + Sync + 'static>(store: Arc<Store>) -> Router<S> 
         .route("/v1/me/devices", get(handle))
         .route("/v1/me/player", get(handle).put(handle))
         .route("/v1/me/player/device", put(handle))
-        .layer(DefaultBodyLimit::max(128 * 1024))
-        .with_state(store)
+        .route("/v1/me/tracks", get(handle).put(handle).delete(handle))
+        .route("/v1/me/albums", get(handle).put(handle).delete(handle))
+        .route("/v1/me/stats", get(handle))
+        .route("/v1/me/playlists/{id}/tracks/reorder", put(handle))
+        .route(
+            "/v1/me/devices/{id}",
+            axum::routing::patch(handle).delete(handle),
+        )
+        .route("/v1/me/player/commands", get(handle).post(handle))
+        .route("/v1/me/player/commands/{id}", axum::routing::delete(handle))
+        .route("/v1/me/events", get(live::events))
+        .layer(DefaultBodyLimit::max(128 * 1024));
+    let avatar_routes = Router::new()
+        .route(
+            "/v1/me/avatar",
+            put(minio::upload_avatar)
+                .post(minio::upload_avatar)
+                .delete(minio::delete_avatar),
+        )
+        .layer(DefaultBodyLimit::max(minio::MAX_AVATAR_BYTES));
+    json_routes.merge(avatar_routes).with_state(store)
 }
 
 pub fn known_path(path: &str) -> bool {
@@ -159,13 +216,25 @@ pub fn known_path(path: &str) -> bool {
             | "/v1/auth/login"
             | "/v1/auth/logout"
             | "/v1/me"
+            | "/v1/me/password"
+            | "/v1/me/avatar"
             | "/v1/me/playlists"
             | "/v1/me/history"
             | "/v1/me/devices"
             | "/v1/me/player"
             | "/v1/me/player/device"
+            | "/v1/me/tracks"
+            | "/v1/me/albums"
+            | "/v1/me/stats"
+            | "/v1/me/events"
+            | "/v1/me/player/commands"
     ) {
         return true;
+    }
+    for prefix in ["/v1/me/devices/", "/v1/me/player/commands/"] {
+        if let Some(id) = path.strip_prefix(prefix) {
+            return identifier(id);
+        }
     }
     let Some(tail) = path.strip_prefix("/v1/me/playlists/") else {
         return false;
@@ -184,6 +253,15 @@ struct Page {
     offset: Option<usize>,
 }
 
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| v.len() <= 128)
+        .map(str::to_string)
+}
+
 async fn handle(
     State(store): State<Arc<Store>>,
     method: Method,
@@ -198,18 +276,17 @@ async fn handle(
         .try_acquire_owned()
         .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "storage busy; retry later"))?;
     let path = uri.path().to_string();
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .filter(|v| v.len() <= 128)
-        .map(str::to_string);
+    let token = bearer(&headers);
     let input = if body.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(&body).map_err(|_| bad("invalid JSON"))?
     };
-    if path == "/v1/auth/login" || path == "/v1/auth/register" {
+    if path == "/v1/auth/login"
+        || path == "/v1/auth/register"
+        || path == "/v1/me/password"
+        || (path == "/v1/me" && method == Method::DELETE)
+    {
         let mut attempts = store
             .auth_attempts
             .lock()
@@ -224,24 +301,48 @@ async fn handle(
         }
         attempts.push(Instant::now());
     }
-    tokio::task::spawn_blocking(move || {
+    let store_bg = store.clone();
+    let (result, cleanup_key) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut db = store
+        let mut db = store_bg
             .db
             .lock()
             .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable"))?;
-        dispatch(
+        let mut user = token
+            .as_deref()
+            .and_then(|t| authenticate(&db, t).ok())
+            .map(|a| a.0);
+        let mut cleanup_key = None;
+        let result = dispatch_with_cleanup(
             &mut db,
             method.as_str(),
             &path,
             token.as_deref(),
             input,
             page,
-        )
+            &mut cleanup_key,
+        );
+        if path == "/v1/auth/login" {
+            user = result
+                .as_ref()
+                .ok()
+                .and_then(|v| v["token"].as_str())
+                .and_then(|t| authenticate(&db, t).ok())
+                .map(|a| a.0);
+        }
+        if result.is_ok() && method != Method::GET {
+            if let Some(user) = user {
+                let _ = store_bg.events.send(user);
+            }
+        }
+        Ok::<(ApiResult, Option<String>), ApiError>((result, cleanup_key))
     })
     .await
-    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage task failed"))?
-    .map(axum::Json)
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage task failed"))??;
+    if let (Some(minio), Some(key)) = (&store.minio, cleanup_key) {
+        minio.delete(&key).await;
+    }
+    result.map(axum::Json)
 }
 
 fn text<'a>(data: &'a Value, field: &str, max: usize) -> Result<&'a str, ApiError> {
@@ -259,8 +360,18 @@ fn identifier(value: &str) -> bool {
 }
 fn track(data: &Value) -> Result<Value, ApiError> {
     let id = text(data, "id", 22)?;
-    if id.len() != 22 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(bad("track id must be a 22-character Spotify id"));
+    let source = data
+        .get("source")
+        .map_or(Some("spotify"), Value::as_str)
+        .ok_or_else(|| bad("invalid track source"))?;
+    match source {
+        "spotify" if id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()) => {}
+        "youtube" if id.len() == 11 && identifier(id) => {}
+        _ => {
+            return Err(bad(
+                "source must be spotify (22-character ID) or youtube (11-character ID)",
+            ));
+        }
     }
     let name = text(data, "name", 500)?;
     let artists = data["artists"]
@@ -295,7 +406,7 @@ fn track(data: &Value) -> Result<Value, ApiError> {
         return Err(bad("invalid duration_ms"));
     }
     Ok(
-        json!({"id":id,"uri":format!("spotify:track:{id}"),"name":name,"artists":artists,"album":data["album"],"image":data["image"],"duration_ms":data["duration_ms"]}),
+        json!({"id":id,"source":source,"uri":if source == "spotify" {format!("spotify:track:{id}")} else {format!("youtube:video:{id}")},"name":name,"artists":artists,"album":data["album"],"image":data["image"],"duration_ms":data["duration_ms"]}),
     )
 }
 fn rows(db: &Connection, sql: &str, user: &str, limit: i64, offset: i64) -> ApiResult {
@@ -311,9 +422,31 @@ fn rows(db: &Connection, sql: &str, user: &str, limit: i64, offset: i64) -> ApiR
     Ok(json!({"items":values,"limit":limit,"offset":offset}))
 }
 fn profile(db: &Connection, user: &str) -> ApiResult {
-    Ok(db.query_row("SELECT id,username,name,created_at FROM users WHERE id=?", [user], |row| {
-        Ok(json!({"id":row.get::<_,String>(0)?,"username":row.get::<_,String>(1)?,"name":row.get::<_,String>(2)?,"created_at":row.get::<_,i64>(3)?}))
-    })?)
+    Ok(db.query_row(
+        "SELECT id,username,name,avatar_url,avatar_seed,created_at FROM users WHERE id=?",
+        [user],
+        |row| {
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "username": row.get::<_, String>(1)?,
+                "name": row.get::<_, String>(2)?,
+                "avatar_url": row.get::<_, Option<String>>(3)?,
+                "avatar_seed": row.get::<_, Option<String>>(4)?,
+                "created_at": row.get::<_, i64>(5)?,
+            }))
+        },
+    )?)
+}
+
+fn verify_user_password(db: &Connection, user: &str, password: &str) -> Result<(), ApiError> {
+    let hash: String = db.query_row("SELECT password FROM users WHERE id=?", [user], |r| {
+        r.get(0)
+    })?;
+    let parsed = PasswordHash::new(&hash)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "stored password invalid"))?;
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "password is incorrect"))
 }
 
 fn player(db: &Connection, user: &str) -> ApiResult {
@@ -352,6 +485,16 @@ fn session(db: &mut Connection, user: &str, device_name: &str) -> ApiResult {
     Ok(json!({"token":token,"token_type":"Bearer","expires_at":expires,"device_id":device}))
 }
 
+fn authenticate(db: &Connection, token: &str) -> Result<(String, String), ApiError> {
+    db.query_row(
+        "SELECT user_id,id FROM sessions WHERE token_hash=? AND expires_at>?",
+        params![digest(token), now()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?
+    .ok_or_else(unauthorized)
+}
+
 fn dispatch(
     db: &mut Connection,
     method: &str,
@@ -359,6 +502,19 @@ fn dispatch(
     token: Option<&str>,
     input: Value,
     page: Page,
+) -> ApiResult {
+    let mut ignored = None;
+    dispatch_with_cleanup(db, method, path, token, input, page, &mut ignored)
+}
+
+fn dispatch_with_cleanup(
+    db: &mut Connection,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    input: Value,
+    page: Page,
+    cleanup_key: &mut Option<String>,
 ) -> ApiResult {
     if path == "/v1/auth/register" || path == "/v1/auth/login" {
         let username = text(&input, "username", 32)?.to_ascii_lowercase();
@@ -426,15 +582,7 @@ fn dispatch(
             .map_err(|_| unauthorized())?;
         return session(db, &id, device_name);
     }
-    let token = token.ok_or_else(unauthorized)?;
-    let account: Option<(String, String)> = db
-        .query_row(
-            "SELECT user_id,id FROM sessions WHERE token_hash=? AND expires_at>?",
-            params![digest(token), now()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (user, device) = account.ok_or_else(unauthorized)?;
+    let (user, device) = authenticate(db, token.ok_or_else(unauthorized)?)?;
     db.execute("UPDATE playback SET revision=revision+1,state=json_set(state,'$.playing',json('false')),updated_at=? WHERE device_id IN (SELECT id FROM sessions WHERE expires_at<=?)", params![now(),now()])?;
     db.execute("DELETE FROM sessions WHERE expires_at<=?", [now()])?;
     db.execute(
@@ -443,6 +591,10 @@ fn dispatch(
     )?;
     let limit = page.limit.unwrap_or(20).clamp(1, 100) as i64;
     let offset = page.offset.unwrap_or(0).min(100_000) as i64;
+    if let Some(result) = library::dispatch(db, method, path, &user, &device, &input, limit, offset)
+    {
+        return result;
+    }
     match (method, path) {
         ("POST", "/v1/auth/logout") => {
             let tx = db.transaction()?;
@@ -453,33 +605,124 @@ fn dispatch(
         }
         ("GET", "/v1/me") => profile(db, &user),
         ("PATCH", "/v1/me") => {
-            let name = text(&input, "name", 100)?.trim();
-            db.execute("UPDATE users SET name=? WHERE id=?", params![name, user])?;
-            profile(db, &user)
+            let has_name = input.get("name").is_some();
+            let has_avatar_url = input.get("avatar_url").is_some();
+            let has_avatar_seed = input.get("avatar_seed").is_some();
+            if !has_name && !has_avatar_url && !has_avatar_seed {
+                return Err(bad("name, avatar_url, or avatar_seed required"));
+            }
+            let name = if has_name {
+                Some(text(&input, "name", 100)?.trim().to_string())
+            } else {
+                None
+            };
+            let avatar_url = if let Some(v) = input.get("avatar_url") {
+                library::image(v)?;
+                Some(v.as_str().map(str::to_string))
+            } else {
+                None
+            };
+            let avatar_seed = if let Some(v) = input.get("avatar_seed") {
+                if v.is_null() {
+                    Some(None)
+                } else {
+                    Some(Some(text(&input, "avatar_seed", 100)?.trim().to_string()))
+                }
+            } else {
+                None
+            };
+            let tx = db.transaction()?;
+            if let Some(name) = name {
+                tx.execute("UPDATE users SET name=? WHERE id=?", params![name, user])?;
+            }
+            if let Some(new_url) = avatar_url {
+                let (cur_url, cur_key): (Option<String>, Option<String>) = tx.query_row(
+                    "SELECT avatar_url, avatar_key FROM users WHERE id=?",
+                    [&user],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if cur_url != new_url {
+                    tx.execute(
+                        "UPDATE users SET avatar_url=?, avatar_key=NULL WHERE id=?",
+                        params![new_url, user],
+                    )?;
+                    *cleanup_key = cur_key;
+                }
+            }
+            if let Some(seed) = avatar_seed {
+                tx.execute(
+                    "UPDATE users SET avatar_seed=? WHERE id=?",
+                    params![seed, user],
+                )?;
+            }
+            let out = profile(&tx, &user)?;
+            tx.commit()?;
+            Ok(out)
         }
-        ("GET", "/v1/me/playlists") => rows(
-            db,
-            "SELECT json_object('id',id,'name',name,'created_at',created_at) FROM playlists WHERE user_id=? ORDER BY created_at DESC,id LIMIT ? OFFSET ?",
-            &user,
-            limit,
-            offset,
-        ),
-        ("POST", "/v1/me/playlists") => {
-            let name = text(&input, "name", 200)?;
-            let id = random_id()?;
-            db.execute(
-                "INSERT INTO playlists VALUES(?,?,?,?)",
-                params![id, user, name, now()],
+        ("PATCH", "/v1/me/password") => {
+            let current = text(&input, "current_password", 128)?;
+            let next = text(&input, "new_password", 128)?;
+            if next.len() < 12 {
+                return Err(bad("password must be 12-128 bytes"));
+            }
+            let revoke_other = input
+                .get("revoke_other_sessions")
+                .map_or(Some(true), Value::as_bool)
+                .ok_or_else(|| bad("revoke_other_sessions must be boolean"))?;
+            verify_user_password(db, &user, current)?;
+            let hash = Argon2::default()
+                .hash_password(next.as_bytes())
+                .map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed")
+                })?
+                .to_string();
+            let tx = db.transaction()?;
+            tx.execute(
+                "UPDATE users SET password=? WHERE id=?",
+                params![hash, user],
             )?;
-            Ok(json!({"id":id,"name":name}))
+            if revoke_other {
+                tx.execute(
+                    "UPDATE playback SET revision=revision+1,state=json_set(state,'$.playing',json('false')),updated_at=? WHERE user_id=? AND device_id IS NOT NULL AND device_id!=?",
+                    params![now(), user, device],
+                )?;
+                tx.execute(
+                    "DELETE FROM sessions WHERE user_id=? AND id!=?",
+                    params![user, device],
+                )?;
+            }
+            tx.commit()?;
+            Ok(json!({"ok":true}))
         }
-        ("GET", "/v1/me/history") => rows(
-            db,
-            "SELECT json_object('event_id',event_id,'track',json(metadata),'played_at',played_at) FROM history WHERE user_id=? ORDER BY played_at DESC,event_id LIMIT ? OFFSET ?",
-            &user,
-            limit,
-            offset,
-        ),
+        ("DELETE", "/v1/me") => {
+            let password = text(&input, "password", 128)?;
+            verify_user_password(db, &user, password)?;
+            let tx = db.transaction()?;
+            let key: Option<String> =
+                tx.query_row("SELECT avatar_key FROM users WHERE id=?", [&user], |r| {
+                    r.get(0)
+                })?;
+            tx.execute("DELETE FROM users WHERE id=?", [&user])?;
+            tx.commit()?;
+            *cleanup_key = key;
+            Ok(json!({"ok":true}))
+        }
+        ("GET", "/v1/me/history") => {
+            let mut page_out = rows(
+                db,
+                "SELECT json_object('event_id',event_id,'track',json(metadata),'played_at',played_at) FROM history WHERE user_id=? ORDER BY played_at DESC,event_id LIMIT ? OFFSET ?",
+                &user,
+                limit,
+                offset,
+            )?;
+            // ponytail: O(1) maintained counter on users; add per-period rollup tables if ranged history counts are ever needed.
+            let total: i64 =
+                db.query_row("SELECT history_count FROM users WHERE id=?", [&user], |r| {
+                    r.get(0)
+                })?;
+            page_out["total"] = json!(total);
+            Ok(page_out)
+        }
         ("POST", "/v1/me/history") => {
             let id = text(&input, "event_id", 64)?;
             if !identifier(id) {
@@ -490,14 +733,25 @@ fn dispatch(
                 .as_i64()
                 .filter(|n| *n > 0 && *n <= now() + 300)
                 .ok_or_else(|| bad("played_at must be Unix seconds, not in the future"))?;
-            db.execute(
+            let tx = db.transaction()?;
+            let inserted = tx.execute(
                 "INSERT INTO history VALUES(?,?,?,?) ON CONFLICT(user_id,event_id) DO NOTHING",
                 params![user, id, metadata.to_string(), played],
             )?;
+            if inserted > 0 {
+                tx.execute(
+                    "UPDATE users SET history_count=history_count+1 WHERE id=?",
+                    [&user],
+                )?;
+            }
+            tx.commit()?;
             Ok(json!({"ok":true}))
         }
         ("DELETE", "/v1/me/history") => {
-            db.execute("DELETE FROM history WHERE user_id=?", [&user])?;
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM history WHERE user_id=?", [&user])?;
+            tx.execute("UPDATE users SET history_count=0 WHERE id=?", [&user])?;
+            tx.commit()?;
             Ok(json!({"ok":true}))
         }
         ("GET", "/v1/me/devices") => rows(
@@ -521,6 +775,7 @@ fn dispatch(
                     return Err(bad("target device is offline or not yours"));
                 }
                 if tx.execute("UPDATE playback SET device_id=?,revision=revision+1,updated_at=? WHERE user_id=? AND revision=?",params![target,now(),user,revision])? != 1 { return Err(conflict()); }
+                tx.execute("DELETE FROM commands WHERE user_id=?", [&user])?;
             } else {
                 let state = &input["state"];
                 let metadata = track(&state["track"])?;
@@ -540,69 +795,34 @@ fn dispatch(
                     .filter(|q| q.len() <= 100)
                     .ok_or_else(|| bad("queue must be an array of at most 100 tracks"))?;
                 let queue = queue.iter().map(track).collect::<Result<Vec<_>, _>>()?;
-                let state = json!({"track":metadata,"youtube_id":video,"position_ms":position,"playing":playing,"queue":queue});
+                let volume = state
+                    .get("volume")
+                    .map_or(Some(1.0), Value::as_f64)
+                    .filter(|n| *n >= 0.0 && *n <= 1.0)
+                    .ok_or_else(|| bad("volume must be 0..1"))?;
+                let shuffle = state
+                    .get("shuffle")
+                    .map_or(Some(false), Value::as_bool)
+                    .ok_or_else(|| bad("shuffle must be boolean"))?;
+                let repeat = state
+                    .get("repeat")
+                    .map_or(Some("off"), Value::as_str)
+                    .filter(|s| matches!(*s, "off" | "track" | "context"))
+                    .ok_or_else(|| bad("invalid repeat"))?;
+                let state = json!({"track":metadata,"youtube_id":video,"position_ms":position,"playing":playing,"queue":queue,"volume":volume,"shuffle":shuffle,"repeat":repeat});
                 if tx.execute("UPDATE playback SET device_id=?,revision=revision+1,state=?,updated_at=? WHERE user_id=? AND revision=? AND (device_id IS NULL OR device_id=?)",params![device,state.to_string(),now(),user,revision,device])? != 1 { return Err(conflict()); }
             }
             let result = player(&tx, &user)?;
             tx.commit()?;
             Ok(result)
         }
-        _ => {
-            let tail = path.strip_prefix("/v1/me/playlists/").ok_or_else(missing)?;
-            let parts: Vec<_> = tail.split('/').collect();
-            let id = parts[0];
-            if !identifier(id) {
-                return Err(bad("invalid playlist id"));
-            }
-            let owned: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM playlists WHERE id=? AND user_id=?)",
-                params![id, user],
-                |r| r.get(0),
-            )?;
-            if !owned {
-                return Err(missing());
-            }
-            match (method, parts.as_slice()) {
-                ("GET", [_]) => {
-                    let name: String =
-                        db.query_row("SELECT name FROM playlists WHERE id=?", [id], |r| r.get(0))?;
-                    let mut result = rows(
-                        db,
-                        "SELECT json_object('track',json(metadata),'added_at',added_at) FROM playlist_tracks WHERE playlist_id=? ORDER BY added_at,track_id LIMIT ? OFFSET ?",
-                        id,
-                        limit,
-                        offset,
-                    )?;
-                    result["id"] = json!(id);
-                    result["name"] = json!(name);
-                    Ok(result)
-                }
-                ("PATCH", [_]) => {
-                    let name = text(&input, "name", 200)?;
-                    db.execute("UPDATE playlists SET name=? WHERE id=?", params![name, id])?;
-                    Ok(json!({"ok":true}))
-                }
-                ("DELETE", [_]) => {
-                    db.execute("DELETE FROM playlists WHERE id=?", [id])?;
-                    Ok(json!({"ok":true}))
-                }
-                ("POST", [_, "tracks"]) => {
-                    let metadata = track(&input["track"])?;
-                    db.execute("INSERT INTO playlist_tracks VALUES(?,?,?,?) ON CONFLICT(playlist_id,track_id) DO UPDATE SET metadata=excluded.metadata",params![id,metadata["id"].as_str(),metadata.to_string(),now()])?;
-                    Ok(json!({"ok":true}))
-                }
-                ("DELETE", [_, "tracks", track_id]) => {
-                    db.execute(
-                        "DELETE FROM playlist_tracks WHERE playlist_id=? AND track_id=?",
-                        params![id, track_id],
-                    )?;
-                    Ok(json!({"ok":true}))
-                }
-                _ => Err(missing()),
-            }
-        }
+        _ => Err(missing()),
     }
 }
+
+#[cfg(test)]
+#[path = "accounts/tests.rs"]
+mod feature_tests;
 
 #[cfg(test)]
 mod tests {
@@ -885,12 +1105,22 @@ mod tests {
         {
             let db = Connection::open(&path).unwrap();
             db.execute_batch("CREATE TABLE users(id TEXT PRIMARY KEY,username TEXT NOT NULL UNIQUE,password TEXT NOT NULL,created_at INTEGER NOT NULL);
-                INSERT INTO users VALUES('legacy-id','legacy','unchanged-password-hash',123);").unwrap();
+                CREATE TABLE history(user_id TEXT NOT NULL,event_id TEXT NOT NULL,metadata TEXT NOT NULL,played_at INTEGER NOT NULL,PRIMARY KEY(user_id,event_id));
+                INSERT INTO users VALUES('legacy-id','legacy','unchanged-password-hash',123);
+                INSERT INTO history VALUES('legacy-id','e1','{}',100),('legacy-id','e2','{}',200);").unwrap();
         }
         for expected in ["legacy", "Legacy User"] {
             let store = Store::open(path.to_str().unwrap()).unwrap();
             let db = store.db.lock().unwrap();
             assert_eq!(profile(&db, "legacy-id").unwrap()["name"], expected);
+            let history_count: i64 = db
+                .query_row(
+                    "SELECT history_count FROM users WHERE id='legacy-id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(history_count, 2);
             let password: String = db
                 .query_row("SELECT password FROM users WHERE id='legacy-id'", [], |r| {
                     r.get(0)

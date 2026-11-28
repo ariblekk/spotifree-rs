@@ -129,6 +129,12 @@ Playback stays on the client; the current web UI is not yet wired to this API.
 | `QRIS_BASE_URL` | unset | Payment gateway base URL, e.g. `https://qris.blek.my.id` |
 | `QRIS_CLIENT_ID` | unset | Gateway Merchant ID (`MCH-...`); required together with `QRIS_API_KEY` |
 | `QRIS_API_KEY` | unset | Gateway secret (`sk_live_...`). Used server-side for direct API auth and webhook HMAC; never reaches the browser |
+| `MINIO_ENDPOINT` | unset | Self-hosted MinIO S3 endpoint (e.g. `http://minio:9000` or `https://s3.example.com`) for `/v1/me/avatar` uploads |
+| `MINIO_BUCKET` | unset | MinIO bucket name for avatars (bucket should allow public read for `avatars/*`) |
+| `MINIO_ACCESS_KEY` | unset | MinIO access key (required with `MINIO_ENDPOINT`, `MINIO_BUCKET`, `MINIO_SECRET_KEY`) |
+| `MINIO_SECRET_KEY` | unset | MinIO secret key (server-side AWS SigV4 signing only) |
+| `MINIO_PUBLIC_URL` | `{endpoint}/{bucket}` | Public base URL returned in `avatar_url` (e.g. `https://cdn.example.com/spotifree-avatars`) |
+| `MINIO_REGION` | `us-east-1` | MinIO S3 region for SigV4 signing |
 
 Every response gets `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy:
 no-referrer` and a restrictive CSP; upstream error bodies are never returned.

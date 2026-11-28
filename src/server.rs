@@ -1769,8 +1769,10 @@ mod tests {
             assert!(reject_unknown_api(path).is_none(), "{path}");
             assert_eq!(cache_control(path), "private, no-store");
         }
-        assert!(reject_unknown_api("/v1/me/tracks").is_some());
-        assert!(reject_unknown_api("/v1/me/albums").is_some());
+        for path in ["/v1/me/password", "/v1/me/avatar", "/v1/me/tracks", "/v1/me/albums", "/v1/me/stats", "/v1/me/events", "/v1/me/devices/abc", "/v1/me/player/commands", "/v1/me/player/commands/abc", "/v1/me/playlists/abc/tracks/reorder"] {
+            assert!(reject_unknown_api(path).is_none(), "{path}");
+            assert_eq!(cache_control(path), "private, no-store");
+        }
         assert!(reject_unknown_api("/v1/me/following").is_some());
         assert!(reject_unknown_api("/v1/me/player/recently-played").is_some());
         assert!(reject_unknown_api("/v1/me/top").is_some());

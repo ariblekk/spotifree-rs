@@ -12,6 +12,24 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- O(1) `total` history count on `GET /v1/me/history` (and `total_plays` on
+  `GET /v1/me/stats`), backed by a maintained `users.history_count` counter with
+  automatic backfill migration so clients never scan or paginate all history to
+  get the total.
+- Account profile & lifecycle: `avatar_url` and `avatar_seed` on `GET`/`PATCH /v1/me`,
+  self-hosted MinIO avatar upload/delete (`PUT`/`POST`/`DELETE /v1/me/avatar` with
+  AWS SigV4 signing, PNG/JPEG/WebP magic-byte validation up to 2 MiB, and automatic
+  old-object cleanup), password rotation (`PATCH /v1/me/password` with optional
+  other-session revocation), and password-confirmed account deletion (`DELETE /v1/me`).
+
+- Local favorites (`/v1/me/tracks`), saved albums, history-based top track/artist
+  counts, playlist descriptions/cover URLs and atomic range reordering.
+- Authenticated account SSE events, bounded remote playback command queue with
+  target-only acknowledgements, and device rename/revoke endpoints. Clients still
+  execute playback; SSE supports reconnect snapshots, not event-log replay.
+- YouTube/YouTube Music track snapshots (`source: youtube`, 11-character video ID)
+  alongside existing Spotify tracks across playlist, history, favorites, and player.
+
 - Local account display `name`: optional at registration, returned by `GET /v1/me`,
   editable with `PATCH /v1/me`. Existing SQLite accounts migrate safely with username
   as their initial name.
