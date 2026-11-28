@@ -35,19 +35,26 @@ curl -X POST http://localhost:8080/v1/auth/login \
   -d '{"username":"alice","password":"a-long-unique-password","device_name":"Phone"}'
 ```
 
-Register creates the account; login returns `{token, token_type, expires_at, device_id}`.
+Register accepts an optional `name` (display name) and returns `{id, username, name}`;
+if omitted, `name` defaults to the username. Login returns `{token, token_type, expires_at, device_id}`.
 Login separately on PC with `device_name: "PC"` to get its own token and device ID.
 Each login is a device session (maximum 20 per account). Send
 `Authorization: Bearer <token>` on every endpoint below. `POST /v1/auth/logout`
 revokes the current token; if it owned playback, playback is paused and ownership cleared.
 Passwords are 12–128 bytes; usernames are 3–32 ASCII letters/digits/underscores,
 case-insensitive. `device_name` is required and at most 80 bytes.
+Display `name` supports Unicode, must be nonblank, at most 100 UTF-8 bytes, and
+cannot contain control characters. Leading/trailing whitespace is trimmed.
+`PATCH /v1/me` requires `name` and updates only the authenticated account's display
+name, never its login username. Existing databases migrate automatically on startup;
+old accounts start with their username as display name.
 
 ## Endpoints
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `/v1/me` | Local profile: `id`, `username`, `created_at` |
+| GET | `/v1/me` | Local profile: `id`, `username`, `name`, `created_at` |
+| PATCH | `/v1/me` | `{ "name": "Ari Haryanto" }` → updated local profile |
 | GET | `/v1/me/playlists` | Playlist summaries |
 | POST | `/v1/me/playlists` | `{ "name": "Favourites" }` → `id`, `name` |
 | GET | `/v1/me/playlists/{id}` | `id`, `name`, paginated `items` with `track`, `added_at` |

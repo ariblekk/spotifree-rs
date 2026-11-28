@@ -12,6 +12,10 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Local account display `name`: optional at registration, returned by `GET /v1/me`,
+  editable with `PATCH /v1/me`. Existing SQLite accounts migrate safely with username
+  as their initial name.
+
 - SQLite-backed Spotifree accounts (Argon2id passwords, hashed bearer sessions),
   private playlists with Spotify metadata snapshots, idempotent listening history,
   device heartbeats, and revision-checked playback handoff state. No Spotify

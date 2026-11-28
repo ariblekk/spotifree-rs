@@ -566,13 +566,15 @@ export default function DocsPage() {
 
         <h3 id="account-auth" className="mb-3 scroll-mt-20 text-lg font-bold">Authentication</h3>
         <Endpoint method="POST" path="/v1/auth/register">
-          Creates a local account and returns <code>id</code> and <code>username</code>.
-          Body: <code>username</code>, <code>password</code>, <code>device_name</code>.
+          Creates a local account and returns <code>id</code>, <code>username</code>, and <code>name</code>.
+          Body: <code>username</code>, <code>password</code>, <code>device_name</code>,
+          plus optional display <code>name</code> (defaults to username).
           Usernames are case-insensitive, 3–32 ASCII letters/digits/underscores;
           passwords are 12–128 bytes, device names 1–80 bytes. Register does not log you in.
         </Endpoint>
         <Endpoint method="POST" path="/v1/auth/login">
-          Same body as register. Returns a new device session and local bearer token
+          Body: <code>username</code>, <code>password</code>, <code>device_name</code>.
+          Returns a new device session and local bearer token
           valid for 30 days. Login separately on each device; maximum 20 sessions per account.
           <Code>{ACCOUNT_SESSION}</Code>
         </Endpoint>
@@ -589,8 +591,14 @@ export default function DocsPage() {
           paused, ownership cleared, and the revision incremented. Returns <code>{'{"ok":true}'}</code>.
         </Endpoint>
         <Endpoint path="/v1/me">
-          Local profile: <code>id</code>, <code>username</code>, <code>created_at</code>.
-          This is not your Spotify profile.
+          Local profile: <code>id</code>, <code>username</code>, <code>name</code>, <code>created_at</code>.
+          This is not your Spotify profile. Old accounts default their name to username.
+        </Endpoint>
+        <Endpoint method="PATCH" path="/v1/me">
+          Save your display name and return the updated profile. Does not change your login
+          username. Name supports Unicode, must be nonblank, at most 100 UTF-8 bytes,
+          and cannot contain control characters. Leading/trailing whitespace is trimmed.
+          <Code>{'{"name":"Ari Haryanto"}'}</Code>
         </Endpoint>
 
         <h3 id="account-library" className="mt-7 mb-3 scroll-mt-20 text-lg font-bold">Playlists and listening history</h3>
