@@ -155,6 +155,51 @@ const SEARCH_JSON = `{
   "playlists": []
 }`;
 
+const ACCOUNT_AUTH = `# Register (creates an account, not a session)
+curl -X POST "${BASE}/v1/auth/register" \\
+  -H 'Content-Type: application/json' \\
+  -d '{"username":"alice","password":"a-long-unique-password","device_name":"Phone"}'
+
+# Login separately on each device; use device_name "PC" on your computer
+curl -X POST "${BASE}/v1/auth/login" \\
+  -H 'Content-Type: application/json' \\
+  -d '{"username":"alice","password":"a-long-unique-password","device_name":"Phone"}'
+
+# Use the returned local token, NOT a Spotify token
+curl "${BASE}/v1/me" -H 'Authorization: Bearer <local-token>'`;
+
+const ACCOUNT_SESSION = `{
+  "token": "<secret-local-bearer-token>",
+  "token_type": "Bearer",
+  "expires_at": 1809000000,
+  "device_id": "<this-device-session-id>"
+}`;
+
+const ACCOUNT_TRACK = {
+  id: "23NgAzXBCwZdtwBn5hQzD5",
+  name: "Song",
+  artists: ["Artist"],
+  album: "Album",
+  image: "https://i.scdn.co/image/example",
+  duration_ms: 200000,
+};
+const ACCOUNT_PLAYER = {
+  revision: 0,
+  state: {
+    track: ACCOUNT_TRACK,
+    youtube_id: "dQw4w9WgXcQ",
+    position_ms: 12000,
+    playing: true,
+    queue: [],
+  },
+};
+const ACCOUNT_HANDOFF = `# Save the exact position first using PUT /v1/me/player.
+# Use that response's revision here (example: 1).
+curl -X PUT "${BASE}/v1/me/player/device" \\
+  -H 'Authorization: Bearer <phone-local-token>' \\
+  -H 'Content-Type: application/json' \\
+  -d '{"revision":1,"device_id":"<pc-device-id>"}'`;
+
 const ERROR_BODY = '{"error":"…"}';
 
 const SECTION_TITLE =
@@ -182,12 +227,12 @@ function Section({
   );
 }
 
-function Endpoint({ path, children }: { path: string; children?: ReactNode }) {
+function Endpoint({ path, method = "GET", children }: { path: string; method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; children?: ReactNode }) {
   return (
     <div className="mb-3.5 border">
       <div className="flex flex-wrap items-center gap-3 border-b px-4 py-3 font-mono text-[13px]">
         <span className="bg-primary px-1.75 py-0.75 text-[11px] font-bold tracking-[0.06em] text-primary-foreground">
-          GET
+          {method}
         </span>
         <span className="break-all">{path}</span>
       </div>
@@ -255,8 +300,9 @@ export default function DocsPage() {
       <p className="mb-11 max-w-[62ch] text-[17px] text-muted-foreground">
         JSON over HTTP. Base URL{" "}
         <code className="text-foreground">{BASE}</code>. Public catalogue endpoints
-        need no application API key or login. Requests use a shared anonymous
-        Spotify session; no user credentials required.
+        need no application API key or login and use a shared anonymous Spotify
+        session. <a href="#local-accounts">Local account endpoints</a> require a
+        Spotifree bearer session; they store your data without calling Spotify.
       </p>
 
       <Section title="Endpoints" first>
@@ -498,6 +544,153 @@ export default function DocsPage() {
         </Note>
       </Section>
 
+      <div id="local-accounts" className="scroll-mt-20">
+      <Section title="Local accounts and storage" lead="Your own Spotifree account, playlists, listening history, and device state. No Spotify login or token required.">
+        <Note title="Storage only — playback stays on the client.">
+          These endpoints read/write SQLite without calling Spotify. Clients submit
+          Spotify metadata snapshots and play YouTube themselves. The existing web
+          player is not yet connected to account storage or device polling. All
+          account/auth responses, including errors, use <code>private, no-store</code>.
+        </Note>
+        <p className="mb-4 text-[15px] text-foreground/80">
+          Jump to <a href="#account-auth">authentication</a>,{" "}
+          <a href="#account-library">playlists and history</a>, or{" "}
+          <a href="#account-devices">devices and playback handoff</a>.
+          Send JSON bodies with <code>Content-Type: application/json</code> (maximum
+          128 KiB). All timestamps are Unix seconds; duration and playback position
+          are milliseconds. Lists use <code>limit=1..100</code> (default 20) and{" "}
+          <code>offset=0..100000</code>, returning <code>items</code>,{" "}
+          <code>limit</code>, and <code>offset</code>. Stop paging when fewer than
+          the requested limit are returned.
+        </p>
+
+        <h3 id="account-auth" className="mb-3 scroll-mt-20 text-lg font-bold">Authentication</h3>
+        <Endpoint method="POST" path="/v1/auth/register">
+          Creates a local account and returns <code>id</code> and <code>username</code>.
+          Body: <code>username</code>, <code>password</code>, <code>device_name</code>.
+          Usernames are case-insensitive, 3–32 ASCII letters/digits/underscores;
+          passwords are 12–128 bytes, device names 1–80 bytes. Register does not log you in.
+        </Endpoint>
+        <Endpoint method="POST" path="/v1/auth/login">
+          Same body as register. Returns a new device session and local bearer token
+          valid for 30 days. Login separately on each device; maximum 20 sessions per account.
+          <Code>{ACCOUNT_SESSION}</Code>
+        </Endpoint>
+        <Code>{ACCOUNT_AUTH}</Code>
+        <Note title="Keep your local token secret.">
+          All endpoints below require <code>Authorization: Bearer &lt;local-token&gt;</code>.
+          Use HTTPS in production. Never send a Spotify token or cookie here, put
+          local tokens in URLs/logs, or store them in browser localStorage. Passwords
+          use Argon2id; stored session tokens are SHA-256 digests. Login/signup have
+          a shared 30-attempt/minute ceiling; public hosting also needs edge rate limits.
+        </Note>
+        <Endpoint method="POST" path="/v1/auth/logout">
+          Revokes the current token. If this device owns playback, playback is
+          paused, ownership cleared, and the revision incremented. Returns <code>{'{"ok":true}'}</code>.
+        </Endpoint>
+        <Endpoint path="/v1/me">
+          Local profile: <code>id</code>, <code>username</code>, <code>created_at</code>.
+          This is not your Spotify profile.
+        </Endpoint>
+
+        <h3 id="account-library" className="mt-7 mb-3 scroll-mt-20 text-lg font-bold">Playlists and listening history</h3>
+        <p className="mb-3 text-[15px] text-foreground/80">
+          Track metadata uses the public search model. The backend constructs the
+          Spotify URI from the 22-character track ID. <code>album</code>,{" "}
+          <code>image</code>, and <code>duration_ms</code> may be omitted/null. Images
+          must use HTTPS; the backend never fetches them. Names are plain text.
+          Snapshots are validated, not verified against or refreshed from Spotify.
+        </p>
+        <Code>{JSON.stringify(ACCOUNT_TRACK, null, 2)}</Code>
+        <Endpoint path="/v1/me/playlists?limit=20&offset=0">
+          Paginated owned playlist summaries: <code>id</code>, <code>name</code>, <code>created_at</code>.
+        </Endpoint>
+        <Endpoint method="POST" path="/v1/me/playlists">
+          Create a playlist. Name must be nonblank and at most 200 bytes.
+          <Code>{'{"name":"Favourites"}'}</Code>
+          Returns <code>id</code> and <code>name</code>.
+        </Endpoint>
+        <Endpoint path="/v1/me/playlists/{id}?limit=20&offset=0">
+          Returns <code>id</code>, <code>name</code>, <code>items</code>, <code>limit</code>,
+          and <code>offset</code>. Each item has <code>track</code> metadata and <code>added_at</code>.
+        </Endpoint>
+        <Endpoint method="PATCH" path="/v1/me/playlists/{id}">
+          Rename an owned playlist. Body: <code>{'{"name":"New name"}'}</code>.
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me/playlists/{id}">
+          Deletes the owned playlist and all its track entries.
+        </Endpoint>
+        <Endpoint method="POST" path="/v1/me/playlists/{id}/tracks">
+          Insert or update a track by Spotify ID; the original added time is preserved.
+          <Code>{JSON.stringify({ track: ACCOUNT_TRACK }, null, 2)}</Code>
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me/playlists/{id}/tracks/{track_id}">
+          Removes the track from the owned playlist. Mutations return <code>{'{"ok":true}'}</code>
+          unless another response is documented. Missing or other users’ playlists return <code>404</code>.
+        </Endpoint>
+        <Endpoint path="/v1/me/history?limit=20&offset=0">
+          Paginated events, newest first. Each item contains <code>event_id</code>,{" "}
+          <code>track</code>, and <code>played_at</code>.
+        </Endpoint>
+        <Endpoint method="POST" path="/v1/me/history">
+          Record once per listening event, not every player tick. Generate a unique
+          event ID (1–64 letters/digits/hyphens/underscores). Retrying the same event
+          ID is idempotent. <code>played_at</code> is Unix seconds, at most 5 minutes in the future.
+          <Code>{JSON.stringify({ event_id: "play-unique-1", track: ACCOUNT_TRACK, played_at: 1795900000 }, null, 2)}</Code>
+          Replace the example timestamp with the actual listening time.
+        </Endpoint>
+        <Endpoint method="DELETE" path="/v1/me/history">
+          Clears all listening history for the authenticated account.
+        </Endpoint>
+
+        <h3 id="account-devices" className="mt-7 mb-3 scroll-mt-20 text-lg font-bold">Devices and playback handoff</h3>
+        <Endpoint path="/v1/me/devices?limit=20&offset=0">
+          Lists this account’s unexpired device sessions: <code>id</code>, <code>name</code>,{" "}
+          <code>last_seen</code>, <code>online</code>. Any authenticated request heartbeats
+          the requesting device; online means seen in the last 60 seconds.
+        </Endpoint>
+        <Endpoint path="/v1/me/player">
+          Returns the saved snapshot, active device, revision, update time, and server time.
+          Initial state has no owner and an empty state object.
+          <Code>{JSON.stringify({ device_id: null, revision: 0, state: {}, updated_at: 1795900000, server_time: 1795900000 }, null, 2)}</Code>
+        </Endpoint>
+        <Endpoint method="PUT" path="/v1/me/player">
+          Claim unowned playback or update state from the active device. Send the
+          last revision read from the server. Required state fields:
+          <code> track</code>, <code>youtube_id</code> (11 characters),{" "}
+          <code>position_ms</code> (0–86400000), <code>playing</code> (boolean), and{" "}
+          <code>queue</code> (up to 100 track snapshots). The client resolves queued tracks to YouTube videos.
+          <Code>{JSON.stringify(ACCOUNT_PLAYER, null, 2)}</Code>
+          Returns a fresh player snapshot with incremented revision. Only the active
+          device may write state. Stale revisions or writes from another device return{" "}
+          <code>409</code>: fetch fresh state instead of blindly retrying.
+        </Endpoint>
+        <Endpoint method="PUT" path="/v1/me/player/device">
+          Transfer ownership to an online session belonging to the same account,
+          preserving state and position. A device may select itself to take over.
+          Returns a fresh snapshot with incremented revision.
+          <Code>{ACCOUNT_HANDOFF}</Code>
+        </Endpoint>
+        <ol className="my-4 flex list-decimal flex-col gap-2 pl-6 text-[15px] text-foreground/80">
+          <li>Login on phone and PC with separate device sessions. Poll player state every 3–5 seconds while the player is open, and on tab focus.</li>
+          <li>Phone pauses locally, saves its exact position, then transfers using the returned revision and PC’s device ID.</li>
+          <li>PC observes ownership, loads/seeks YouTube, and resumes if <code>state.playing</code> is true. Browser autoplay may require a user gesture.</li>
+          <li>Clients must pause when ownership changes or the network fails. Stop or slow polling when not using the player.</li>
+        </ol>
+        <Note title="Not a server-side audio player.">
+          The server does not advance position, stream audio, or send YouTube commands.
+          Polling introduces handoff delay; gapless playback is not guaranteed. Client
+          login/library UI, player polling, and YouTube integration still need implementing.
+        </Note>
+        <p className="text-sm text-muted-foreground">
+          Storage: <code>DATABASE_PATH</code> defaults to <code>data/spotifree.db</code>;
+          Docker uses a persistent volume at <code>/data/spotifree.db</code>. Back up
+          using SQLite’s online backup or stop the server before copying; copying a live
+          database without its WAL is unsafe. Keep the database private and use one backend instance.
+        </p>
+      </Section>
+      </div>
+
       <Section title="Errors">
         <Table>
           <TableHeader>
@@ -514,6 +707,11 @@ export default function DocsPage() {
               <Td>Bad param, or an id that is not a Spotify id</Td>
             </TableRow>
             <TableRow>
+              <TdMono>401</TdMono>
+              <TdMono>{ERROR_BODY}</TdMono>
+              <Td>Missing, invalid, revoked, or expired local bearer session</Td>
+            </TableRow>
+            <TableRow>
               <TdMono>403</TdMono>
               <TdMono>{ERROR_BODY}</TdMono>
               <Td>
@@ -524,7 +722,22 @@ export default function DocsPage() {
             <TableRow>
               <TdMono>404</TdMono>
               <TdMono>{ERROR_BODY}</TdMono>
-              <Td>Unknown API path</Td>
+              <Td>Unknown API path, missing resource, or a playlist not owned by this account</Td>
+            </TableRow>
+            <TableRow>
+              <TdMono>409</TdMono>
+              <TdMono>{ERROR_BODY}</TdMono>
+              <Td>Username unavailable, stale playback revision, or state write from a non-owner device</Td>
+            </TableRow>
+            <TableRow>
+              <TdMono>429</TdMono>
+              <TdMono>{ERROR_BODY}</TdMono>
+              <Td>Login/signup attempt ceiling or bounded storage work exhausted; wait before retrying</Td>
+            </TableRow>
+            <TableRow>
+              <TdMono>500 / 503</TdMono>
+              <TdMono>{ERROR_BODY}</TdMono>
+              <Td>Storage failure or unavailable storage worker</Td>
             </TableRow>
             <TableRow>
               <TdMono>502</TdMono>
@@ -537,9 +750,11 @@ export default function DocsPage() {
 
       <Section title="Fair use">
         <p className="mb-4.5 text-[15px] text-foreground/80">
-          There is no auth and no rate limit: anyone who can reach the host can
-          call it. Please cache ids you already have, and add your own auth if
-          you run a public app on top of it.
+          Public catalogue routes have no application login requirement. Local
+          account routes require bearer sessions, with a shared login/signup attempt
+          ceiling. Use HTTPS, restrict allowed origins, and add edge rate limits
+          when hosting publicly. Cache catalogue IDs you already have; never cache
+          private account responses.
         </p>
         <p className="text-[15px] text-foreground/80">
           Unofficial and unaffiliated with Spotify. The upstream protocol can

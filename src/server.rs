@@ -10,10 +10,12 @@
 //! Same-origin requests are always allowed when `ALLOWED_ORIGIN` is set. Leave it
 //! unset to accept any origin, which is what a native app or `curl` needs anyway.
 //!
-//! The API is public: it reads Spotify's catalogue and holds no user data. That
-//! is also why there is no API key — a key shipped to a browser bundle is
-//! readable by anyone, so it would only pretend to protect something. Put a CDN
-//! (Cloudflare rate limiting, WAF) or a private network in front if you need more.
+//! Catalogue endpoints are public. Local account endpoints use bearer sessions
+//! and SQLite; they never accept Spotify credentials or stream audio.
+//! Use HTTPS and edge rate limits for public hosting.
+
+#[path = "accounts.rs"]
+mod accounts;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -382,6 +384,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(8080);
     let addr = format!("{bind}:{port}");
 
+    let database = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "data/spotifree.db".into());
+    if let Some(parent) = std::path::Path::new(&database).parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let accounts = Arc::new(accounts::Store::open(&database)?);
     let session = Session::new().await?;
     let state = Arc::new(App {
         session,
@@ -416,6 +423,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Middleware only needs the origin list, not the whole app state.
     let cors = Cors::from(&state.config);
     let app = Router::new()
+        .merge(accounts::router(accounts))
         .route("/v1/search", get(search))
         .route("/v1/search/suggest", get(search_suggest))
         .route("/v1/charts", get(charts))
@@ -1449,12 +1457,12 @@ async fn cors_preflight(
         let headers = response.headers_mut();
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, HEAD, OPTIONS"),
+            HeaderValue::from_static("GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
-                "accept, content-type",
+                "accept, authorization, content-type",
             ),
         );
         headers.insert(
@@ -1550,6 +1558,8 @@ fn cache_control(path: &str) -> &'static str {
         "public, max-age=31536000, immutable"
     } else if path == "/healthz" {
         "no-store"
+    } else if path == "/v1/me" || path.starts_with("/v1/me/") || path.starts_with("/v1/auth/") {
+        "private, no-store"
     } else if path == "/v1/donate" || path.starts_with("/v1/donate/") {
         // Payment answers are per-visitor and short-lived: never cache them.
         "no-store"
@@ -1617,7 +1627,7 @@ async fn add_security_headers(request: Request, next: Next) -> Response {
 /// `/v1/...` that no route matches must be a JSON 404, not the SPA shell.
 fn reject_unknown_api(path: &str) -> Option<Response> {
     if let Some(rest) = path.strip_prefix("/v1/") {
-        let known = rest == "search"
+        let known = accounts::known_path(path) || rest == "search"
             || rest == "search/suggest"
             || rest == "charts"
             || rest == "browse"
@@ -1755,8 +1765,10 @@ mod tests {
         assert!(reject_unknown_api("/v1/donate/qris/123_abc/cancel").is_none());
         assert!(reject_unknown_api("/v1/donate/webhook").is_none());
         assert!(reject_unknown_api("/v1/donate/other").is_some());
-        assert!(reject_unknown_api("/v1/me").is_some());
-        assert!(reject_unknown_api("/v1/me/playlists").is_some());
+        for path in ["/v1/auth/register", "/v1/auth/login", "/v1/auth/logout", "/v1/me", "/v1/me/playlists", "/v1/me/playlists/abc/tracks", "/v1/me/history", "/v1/me/devices", "/v1/me/player", "/v1/me/player/device"] {
+            assert!(reject_unknown_api(path).is_none(), "{path}");
+            assert_eq!(cache_control(path), "private, no-store");
+        }
         assert!(reject_unknown_api("/v1/me/tracks").is_some());
         assert!(reject_unknown_api("/v1/me/albums").is_some());
         assert!(reject_unknown_api("/v1/me/following").is_some());

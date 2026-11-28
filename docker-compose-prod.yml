@@ -19,6 +19,7 @@ services:
     stop_grace_period: 15s
     environment:
       PORT: 8080
+      DATABASE_PATH: /data/spotifree.db
       BIND: 0.0.0.0
       # Empty = allow any origin (origin check bypassed). Set a comma-separated
       # list like https://app.example.com to restrict cross-site callers.
@@ -45,6 +46,8 @@ services:
       - dokploy-network
 
     # Hardening: no writes to the image, no extra caps, no privilege escalation.
+    volumes:
+      - spotifree-data:/data
     read_only: true
     tmpfs:
       - /tmp:size=16m
@@ -70,6 +73,9 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  spotifree-data:
 
 networks:
   dokploy-network:

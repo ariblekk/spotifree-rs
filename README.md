@@ -99,6 +99,7 @@ all-in-one image and the Vite dev proxy both need.
 | `GET /v1/browse` | browse / explore categories list (`id`, `title`, `color`, `image_url`) |
 | `GET /v1/genre/{id}` | curated genre page with sections (`playlists`, `releases`, subgenres) |
 | `GET /v1/charts/{id\|global}?top=<daily\|alltime>` | 50 ranked rows + `trending` / `popular_albums` / `popular_artists` |
+| `/v1/auth/*`, `/v1/me*` | Local account, playlist, history and playback-state storage; [API contract](docs/accounts.md), no Spotify token needed |
 | `GET /v1/donate` | `{ qris, amounts, max }` — whether QRIS is configured, plus presets |
 | `POST /v1/donate/qris` `{"amount":25000}` | dynamic QRIS bill: `qris_id`, final `amount` including unique code, `qris_code`, `expires_at` |
 | `GET /v1/donate/qris/{id}` | `{ paid, status }` for polling a bill |
@@ -115,12 +116,15 @@ Detail endpoints return Spotify's object as-is. Failed upstream calls answer
 
 Catalogue endpoints are public: no application API key or login required.
 Protect public deployments at the edge (Cloudflare rate limiting / WAF) or on a
-private network. User authentication and account endpoints are not supported.
+private network. Local Spotifree accounts use SQLite independently of Spotify;
+see [accounts, playlists, history, and device state API](docs/accounts.md).
+Playback stays on the client; the current web UI is not yet wired to this API.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ALLOWED_ORIGIN` | unset = any | Comma-separated UI origins allowed to call the API cross-site (also enables CORS + preflight) |
 | `BIND` | `0.0.0.0` | Listen address; use `127.0.0.1` for local-only |
+| `DATABASE_PATH` | `data/spotifree.db` | Local account SQLite file; Docker uses `/data/spotifree.db` on a persistent volume |
 | `FRONTEND_DIR` | `web/dist` | Directory holding the built frontend (unused when it is not present) |
 | `QRIS_BASE_URL` | unset | Payment gateway base URL, e.g. `https://qris.blek.my.id` |
 | `QRIS_CLIENT_ID` | unset | Gateway Merchant ID (`MCH-...`); required together with `QRIS_API_KEY` |

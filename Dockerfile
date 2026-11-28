@@ -28,12 +28,14 @@ RUN touch src/lib.rs src/bin/serve.rs && cargo build --release --bin serve
 FROM alpine:3.20
 
 RUN apk add --no-cache ca-certificates && \
-    adduser -D -H -u 10001 app
+    adduser -D -H -u 10001 app && \
+    mkdir -p /data && chown app:app /data
 
 COPY --from=build /app/target/release/serve /usr/local/bin/serve
 
 USER app
 ENV PORT=8080
+ENV DATABASE_PATH=/data/spotifree.db
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

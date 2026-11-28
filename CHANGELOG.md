@@ -12,6 +12,13 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- SQLite-backed Spotifree accounts (Argon2id passwords, hashed bearer sessions),
+  private playlists with Spotify metadata snapshots, idempotent listening history,
+  device heartbeats, and revision-checked playback handoff state. No Spotify
+  credentials/upstream calls; YouTube playback remains client-side.
+- Persistent SQLite volumes in Docker Compose and `DATABASE_PATH` configuration.
+  API contract: `docs/accounts.md`; client UI/player integration is not included.
+
 - `cargo run -- serve` starts the HTTP server; `cargo run --bin serve` remains supported.
 - `VITE_API_BASE`: build-time env var for the UI. Unset keeps requests relative
   (same-origin, used by the all-in-one image and the Vite dev proxy); set it to
