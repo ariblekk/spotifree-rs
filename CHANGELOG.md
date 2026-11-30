@@ -5,6 +5,20 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- Exclude environment files, private-key containers, and local `.bak` files from
+  Docker build contexts. Avatar uploads retain a work permit through storage I/O
+  and revalidate sessions before saving; failed saves clean up new objects best-effort.
+  Signed MinIO requests reject redirects and ambiguous endpoint URLs.
+
+### Deprecated
+
+- Remote command queue endpoints now return `410 Gone`; SSE no longer includes
+  `commands`. Online account-device selection and revision-checked playback handoff
+  remain supported. TWS/Bluetooth/speaker output selection stays client/OS-side.
+  Legacy command tables are retained but no longer used.
+
 ### Removed
 
 - `/v1/me*` endpoints, Profile UI, CLI `me`, and user credential support due to
@@ -12,6 +26,12 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Authentication rate limits per IP (30/minute) and normalized login username
+  (10/minute), replacing the global ceiling. Optional exact `TRUSTED_PROXY_IPS`
+  safely resolves `X-Forwarded-For`; throttled auth responses include `Retry-After`.
+- Local favorite artists via `GET`/`PUT`/`DELETE /v1/me/artists`: validated Spotify
+  artist snapshots, paginated per-account storage, idempotent saves/removal, and
+  metadata updates preserving original added time using existing SQLite collections.
 - O(1) `total` history count on `GET /v1/me/history` (and `total_plays` on
   `GET /v1/me/stats`), backed by a maintained `users.history_count` counter with
   automatic backfill migration so clients never scan or paginate all history to
@@ -24,8 +44,7 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Local favorites (`/v1/me/tracks`), saved albums, history-based top track/artist
   counts, playlist descriptions/cover URLs and atomic range reordering.
-- Authenticated account SSE events, bounded remote playback command queue with
-  target-only acknowledgements, and device rename/revoke endpoints. Clients still
+- Authenticated account SSE events and device rename/revoke endpoints. Clients
   execute playback; SSE supports reconnect snapshots, not event-log replay.
 - YouTube/YouTube Music track snapshots (`source: youtube`, 11-character video ID)
   alongside existing Spotify tracks across playlist, history, favorites, and player.

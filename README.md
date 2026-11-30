@@ -99,7 +99,7 @@ all-in-one image and the Vite dev proxy both need.
 | `GET /v1/browse` | browse / explore categories list (`id`, `title`, `color`, `image_url`) |
 | `GET /v1/genre/{id}` | curated genre page with sections (`playlists`, `releases`, subgenres) |
 | `GET /v1/charts/{id\|global}?top=<daily\|alltime>` | 50 ranked rows + `trending` / `popular_albums` / `popular_artists` |
-| `/v1/auth/*`, `/v1/me*` | Local account, playlist, history and playback-state storage; [API contract](docs/accounts.md), no Spotify token needed |
+| `/v1/auth/*`, `/v1/me*` | Local account, playlist, favorite track/artist, saved album, history and playback-state storage; [API contract](docs/accounts.md), no Spotify token needed |
 | `GET /v1/donate` | `{ qris, amounts, max }` — whether QRIS is configured, plus presets |
 | `POST /v1/donate/qris` `{"amount":25000}` | dynamic QRIS bill: `qris_id`, final `amount` including unique code, `qris_code`, `expires_at` |
 | `GET /v1/donate/qris/{id}` | `{ paid, status }` for polling a bill |
@@ -125,6 +125,7 @@ Playback stays on the client; the current web UI is not yet wired to this API.
 | `ALLOWED_ORIGIN` | unset = any | Comma-separated UI origins allowed to call the API cross-site (also enables CORS + preflight) |
 | `BIND` | `0.0.0.0` | Listen address; use `127.0.0.1` for local-only |
 | `DATABASE_PATH` | `data/spotifree.db` | Local account SQLite file; Docker uses `/data/spotifree.db` on a persistent volume |
+| `TRUSTED_PROXY_IPS` | unset = none | Exact comma-separated reverse proxy IPs allowed to supply `X-Forwarded-For` for auth limits (30/IP/minute, login also 10/username/minute); [proxy setup](docs/accounts.md#authentication) |
 | `FRONTEND_DIR` | `web/dist` | Directory holding the built frontend (unused when it is not present) |
 | `QRIS_BASE_URL` | unset | Payment gateway base URL, e.g. `https://qris.blek.my.id` |
 | `QRIS_CLIENT_ID` | unset | Gateway Merchant ID (`MCH-...`); required together with `QRIS_API_KEY` |

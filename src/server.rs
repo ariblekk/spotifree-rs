@@ -181,7 +181,11 @@ impl Cache {
 
     fn get(&self, key: &str) -> Option<Bytes> {
         let body = self.peek(key);
-        let counter = if body.is_some() { &self.hits } else { &self.misses };
+        let counter = if body.is_some() {
+            &self.hits
+        } else {
+            &self.misses
+        };
         counter.fetch_add(1, Ordering::Relaxed);
         body
     }
@@ -247,7 +251,10 @@ impl Cache {
     }
 
     fn entry_count(&self) -> usize {
-        self.entries.lock().map(|entries| entries.len()).unwrap_or(0)
+        self.entries
+            .lock()
+            .map(|entries| entries.len())
+            .unwrap_or(0)
     }
 
     fn bytes_count(&self) -> usize {
@@ -385,7 +392,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("{bind}:{port}");
 
     let database = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "data/spotifree.db".into());
-    if let Some(parent) = std::path::Path::new(&database).parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = std::path::Path::new(&database)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent)?;
     }
     let accounts = Arc::new(accounts::Store::open(&database)?);
@@ -481,9 +491,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Let in-flight requests finish instead of cutting them on a restart.
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     println!("spotifree-rs stopped");
 
@@ -563,10 +576,7 @@ async fn legacy_page(uri: axum::http::Uri) -> axum::response::Redirect {
     axum::response::Redirect::permanent(&format!("{route}{query}"))
 }
 
-async fn search(
-    State(state): State<Arc<App>>,
-    Query(params): Query<SearchParams>,
-) -> Response {
+async fn search(State(state): State<Arc<App>>, Query(params): Query<SearchParams>) -> Response {
     let query = params.q.trim();
     if query.is_empty() {
         return deny(StatusCode::BAD_REQUEST, "q must not be empty");
@@ -623,9 +633,7 @@ async fn search_suggest(
         .cache
         .get_or_fetch(key, TTL_SUGGEST, async {
             match state.session.search_suggestions(query).await {
-                Ok(data) => Some(Bytes::from(
-                    serde_json::to_vec(&data).unwrap_or_default(),
-                )),
+                Ok(data) => Some(Bytes::from(serde_json::to_vec(&data).unwrap_or_default())),
                 Err(error) => {
                     eprintln!("search_suggestions failed: {error}");
                     None
@@ -640,17 +648,11 @@ async fn search_suggest(
     }
 }
 
-async fn track_detail(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn track_detail(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     lookup(&state, Detail::Track, &id).await
 }
 
-async fn track_credits(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn track_credits(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     if !valid_id(&id) {
         return deny(StatusCode::BAD_REQUEST, "invalid track id");
     }
@@ -661,9 +663,7 @@ async fn track_credits(
         .cache
         .get_or_fetch(key, TTL_CREDITS, async {
             match state.session.track_credits(&id).await {
-                Ok(data) => Some(Bytes::from(
-                    serde_json::to_vec(&data).unwrap_or_default(),
-                )),
+                Ok(data) => Some(Bytes::from(serde_json::to_vec(&data).unwrap_or_default())),
                 Err(error) => {
                     eprintln!("track_credits failed: {error}");
                     None
@@ -678,10 +678,7 @@ async fn track_credits(
     }
 }
 
-async fn track_recommendations(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn track_recommendations(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     if !valid_id(&id) {
         return deny(StatusCode::BAD_REQUEST, "invalid track id");
     }
@@ -692,9 +689,7 @@ async fn track_recommendations(
         .cache
         .get_or_fetch(key, TTL_RECOMMENDATIONS, async {
             match state.session.track_recommendations(&id).await {
-                Ok(data) => Some(Bytes::from(
-                    serde_json::to_vec(&data).unwrap_or_default(),
-                )),
+                Ok(data) => Some(Bytes::from(serde_json::to_vec(&data).unwrap_or_default())),
                 Err(error) => {
                     eprintln!("track_recommendations failed: {error}");
                     None
@@ -712,10 +707,7 @@ async fn track_recommendations(
 /// Charts for Indonesia (`id`) or the world (`global`).
 /// `GET /api/charts` uses the configured market; `GET /api/charts/{country}`
 /// takes `id` or `global`.
-async fn charts(
-    State(state): State<Arc<App>>,
-    Query(params): Query<ChartParams>,
-) -> Response {
+async fn charts(State(state): State<Arc<App>>, Query(params): Query<ChartParams>) -> Response {
     charts_for(state, params).await
 }
 
@@ -750,7 +742,11 @@ async fn charts_for(state: Arc<App>, params: ChartParams) -> Response {
         );
     }
 
-    let country = if wanted == "GLOBAL" { HUB_COUNTRY } else { "ID" };
+    let country = if wanted == "GLOBAL" {
+        HUB_COUNTRY
+    } else {
+        "ID"
+    };
     let label = wanted.to_lowercase();
 
     let top = match params
@@ -764,7 +760,10 @@ async fn charts_for(state: Arc<App>, params: ChartParams) -> Response {
         None | Some("daily") => "daily",
         Some("alltime") => "alltime",
         Some(_) => {
-            return deny(StatusCode::BAD_REQUEST, "top must be one of: daily, alltime");
+            return deny(
+                StatusCode::BAD_REQUEST,
+                "top must be one of: daily, alltime",
+            );
         }
     };
 
@@ -773,11 +772,7 @@ async fn charts_for(state: Arc<App>, params: ChartParams) -> Response {
     let fetched = state
         .cache
         .get_or_fetch(key, TTL_CHARTS, async {
-            let mut charts = match state
-                .session
-                .charts(country, Some(top), CHART_ROWS)
-                .await
-            {
+            let mut charts = match state.session.charts(country, Some(top), CHART_ROWS).await {
                 Ok(charts) => charts,
                 Err(error) => {
                     eprintln!("charts failed: {error}");
@@ -789,9 +784,7 @@ async fn charts_for(state: Arc<App>, params: ChartParams) -> Response {
             // reach it.
             charts.country = label.clone();
 
-            Some(Bytes::from(
-                serde_json::to_vec(&charts).unwrap_or_default(),
-            ))
+            Some(Bytes::from(serde_json::to_vec(&charts).unwrap_or_default()))
         })
         .await;
 
@@ -801,18 +794,14 @@ async fn charts_for(state: Arc<App>, params: ChartParams) -> Response {
     }
 }
 
-async fn browse_categories(
-    State(state): State<Arc<App>>,
-) -> Response {
+async fn browse_categories(State(state): State<Arc<App>>) -> Response {
     let key = "browse:categories".to_string();
 
     let fetched = state
         .cache
         .get_or_fetch(key, TTL_COLLECTION, async {
             match state.session.browse_categories().await {
-                Ok(data) => Some(Bytes::from(
-                    serde_json::to_vec(&data).unwrap_or_default(),
-                )),
+                Ok(data) => Some(Bytes::from(serde_json::to_vec(&data).unwrap_or_default())),
                 Err(error) => {
                     eprintln!("browse_categories failed: {error}");
                     None
@@ -844,10 +833,7 @@ struct DonateBody {
 
 /// Create a dynamic QRIS bill through the gateway. The API key stays on this
 /// side; the browser only ever sees the QR string and its status.
-async fn donate_qris(
-    State(state): State<Arc<App>>,
-    body: Option<Json<DonateBody>>,
-) -> Response {
+async fn donate_qris(State(state): State<Arc<App>>, body: Option<Json<DonateBody>>) -> Response {
     let Some(gateway) = state.config.qris.as_ref() else {
         return deny(StatusCode::SERVICE_UNAVAILABLE, "QRIS is not configured");
     };
@@ -903,16 +889,16 @@ async fn donate_qris(
         }
         Err(error) => {
             eprintln!("create payment answer was not JSON: {error}");
-            deny(StatusCode::BAD_GATEWAY, "payment gateway sent an odd answer")
+            deny(
+                StatusCode::BAD_GATEWAY,
+                "payment gateway sent an odd answer",
+            )
         }
     }
 }
 
 /// Poll one bill. Public on the gateway side, so no key is needed here.
-async fn donate_status(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn donate_status(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(gateway) = state.config.qris.as_ref() else {
         return deny(StatusCode::SERVICE_UNAVAILABLE, "QRIS is not configured");
     };
@@ -944,12 +930,18 @@ async fn donate_status(
     };
 
     if !answer.status().is_success() {
-        return deny(StatusCode::BAD_GATEWAY, "payment gateway rejected the check");
+        return deny(
+            StatusCode::BAD_GATEWAY,
+            "payment gateway rejected the check",
+        );
     }
 
     match answer.json::<serde_json::Value>().await {
         Ok(data) => {
-            let status = data.get("status").cloned().unwrap_or(serde_json::Value::Null);
+            let status = data
+                .get("status")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             Json(serde_json::json!({
                 "paid": data.get("paid").and_then(serde_json::Value::as_bool).unwrap_or(false),
                 "status": status,
@@ -958,7 +950,10 @@ async fn donate_status(
         }
         Err(error) => {
             eprintln!("qr-status answer was not JSON: {error}");
-            deny(StatusCode::BAD_GATEWAY, "payment gateway sent an odd answer")
+            deny(
+                StatusCode::BAD_GATEWAY,
+                "payment gateway sent an odd answer",
+            )
         }
     }
 }
@@ -995,10 +990,7 @@ fn donate_payload(amount: u64, invoice: &str) -> serde_json::Value {
 
 /// Release a pending bill immediately instead of keeping its unique amount slot
 /// occupied until expiry. Paid or already-expired bills are safe no-ops here.
-async fn donate_cancel(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn donate_cancel(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let Some(gateway) = state.config.qris.as_ref() else {
         return deny(StatusCode::SERVICE_UNAVAILABLE, "QRIS is not configured");
     };
@@ -1061,10 +1053,9 @@ async fn donate_webhook(
             .map(str::to_string)
     };
 
-    let (Some(timestamp), Some(signature)) = (
-        header("x-gateway-timestamp"),
-        header("x-gateway-signature"),
-    ) else {
+    let (Some(timestamp), Some(signature)) =
+        (header("x-gateway-timestamp"), header("x-gateway-signature"))
+    else {
         return deny(StatusCode::BAD_REQUEST, "missing signature headers");
     };
 
@@ -1078,7 +1069,10 @@ async fn donate_webhook(
     }
 
     // `t=1731751234,v1=<hex>`; only the v1 HMAC is checked here.
-    let Some(signature) = signature.split(',').find_map(|part| part.strip_prefix("v1=")) else {
+    let Some(signature) = signature
+        .split(',')
+        .find_map(|part| part.strip_prefix("v1="))
+    else {
         return deny(StatusCode::BAD_REQUEST, "missing v1 signature");
     };
 
@@ -1159,10 +1153,7 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
-async fn genre_detail(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn genre_detail(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     if !valid_id(&id) {
         return deny(StatusCode::BAD_REQUEST, "invalid genre id");
     }
@@ -1173,9 +1164,7 @@ async fn genre_detail(
         .cache
         .get_or_fetch(key, TTL_COLLECTION, async {
             match state.session.genre(&id).await {
-                Ok(data) => Some(Bytes::from(
-                    serde_json::to_vec(&data).unwrap_or_default(),
-                )),
+                Ok(data) => Some(Bytes::from(serde_json::to_vec(&data).unwrap_or_default())),
                 Err(error) => {
                     eprintln!("genre_detail failed: {error}");
                     None
@@ -1190,17 +1179,11 @@ async fn genre_detail(
     }
 }
 
-async fn album_detail(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn album_detail(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     lookup(&state, Detail::Album, &id).await
 }
 
-async fn artist_detail(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn artist_detail(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     lookup(&state, Detail::Artist, &id).await
 }
 
@@ -1230,9 +1213,7 @@ async fn artist_discography(
                 .artist_discography(&id, category, offset, limit)
                 .await
             {
-                Ok(data) => Some(Bytes::from(
-                    serde_json::to_vec(&data).unwrap_or_default(),
-                )),
+                Ok(data) => Some(Bytes::from(serde_json::to_vec(&data).unwrap_or_default())),
                 Err(error) => {
                     eprintln!("artist_discography failed: {error}");
                     None
@@ -1247,10 +1228,7 @@ async fn artist_discography(
     }
 }
 
-async fn playlist_detail(
-    State(state): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn playlist_detail(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     lookup(&state, Detail::Playlist, &id).await
 }
 
@@ -1313,9 +1291,7 @@ async fn lookup(state: &App, detail: Detail, id: &str) -> Response {
             };
 
             match result {
-                Ok(data) => Some(Bytes::from(
-                    serde_json::to_vec(&data).unwrap_or_default(),
-                )),
+                Ok(data) => Some(Bytes::from(serde_json::to_vec(&data).unwrap_or_default())),
                 Err(error) => {
                     eprintln!("{} failed: {error}", detail.operation());
                     None
@@ -1334,7 +1310,10 @@ async fn lookup(state: &App, detail: Detail, id: &str) -> Response {
 /// longer goes through `Json`'s serializer.
 fn json_body(body: Bytes) -> Response {
     (
-        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
         body,
     )
         .into_response()
@@ -1425,11 +1404,7 @@ fn add_cors(cors: &Cors, request: &Request, mut response: Response) -> Response 
 /// Answer the CORS preflight without touching the routes: `OPTIONS` is not
 /// routed, so without this a cross-origin `GET` with a custom header fails
 /// before it is ever sent.
-async fn cors_preflight(
-    State(cors): State<Cors>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn cors_preflight(State(cors): State<Cors>, request: Request, next: Next) -> Response {
     if request.method() == axum::http::Method::OPTIONS
         && request.headers().contains_key(header::ORIGIN)
         && !cors.allowed.is_empty()
@@ -1461,9 +1436,7 @@ async fn cors_preflight(
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static(
-                "accept, authorization, content-type",
-            ),
+            HeaderValue::from_static("accept, authorization, content-type"),
         );
         headers.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -1627,7 +1600,8 @@ async fn add_security_headers(request: Request, next: Next) -> Response {
 /// `/v1/...` that no route matches must be a JSON 404, not the SPA shell.
 fn reject_unknown_api(path: &str) -> Option<Response> {
     if let Some(rest) = path.strip_prefix("/v1/") {
-        let known = accounts::known_path(path) || rest == "search"
+        let known = accounts::known_path(path)
+            || rest == "search"
             || rest == "search/suggest"
             || rest == "charts"
             || rest == "browse"
@@ -1765,11 +1739,34 @@ mod tests {
         assert!(reject_unknown_api("/v1/donate/qris/123_abc/cancel").is_none());
         assert!(reject_unknown_api("/v1/donate/webhook").is_none());
         assert!(reject_unknown_api("/v1/donate/other").is_some());
-        for path in ["/v1/auth/register", "/v1/auth/login", "/v1/auth/logout", "/v1/me", "/v1/me/playlists", "/v1/me/playlists/abc/tracks", "/v1/me/history", "/v1/me/devices", "/v1/me/player", "/v1/me/player/device"] {
+        for path in [
+            "/v1/auth/register",
+            "/v1/auth/login",
+            "/v1/auth/logout",
+            "/v1/me",
+            "/v1/me/playlists",
+            "/v1/me/playlists/abc/tracks",
+            "/v1/me/history",
+            "/v1/me/devices",
+            "/v1/me/player",
+            "/v1/me/player/device",
+        ] {
             assert!(reject_unknown_api(path).is_none(), "{path}");
             assert_eq!(cache_control(path), "private, no-store");
         }
-        for path in ["/v1/me/password", "/v1/me/avatar", "/v1/me/tracks", "/v1/me/albums", "/v1/me/stats", "/v1/me/events", "/v1/me/devices/abc", "/v1/me/player/commands", "/v1/me/player/commands/abc", "/v1/me/playlists/abc/tracks/reorder"] {
+        for path in [
+            "/v1/me/password",
+            "/v1/me/avatar",
+            "/v1/me/tracks",
+            "/v1/me/albums",
+            "/v1/me/artists",
+            "/v1/me/stats",
+            "/v1/me/events",
+            "/v1/me/devices/abc",
+            "/v1/me/player/commands",
+            "/v1/me/player/commands/abc",
+            "/v1/me/playlists/abc/tracks/reorder",
+        ] {
             assert!(reject_unknown_api(path).is_none(), "{path}");
             assert_eq!(cache_control(path), "private, no-store");
         }
@@ -1799,7 +1796,9 @@ mod tests {
     fn donation_payload_matches_gateway_contract() {
         let payload = donate_payload(25_000, "DONATE-1");
         assert_eq!(
-            payload.pointer("/order/amount").and_then(|value| value.as_u64()),
+            payload
+                .pointer("/order/amount")
+                .and_then(|value| value.as_u64()),
             Some(25_000)
         );
         assert_eq!(
@@ -1849,7 +1848,11 @@ mod tests {
         let cache = Cache::default();
         assert!(cache.get("none").is_none());
         assert_eq!(cache.bytes_count(), 0);
-        cache.insert("k".into(), Bytes::from_static(b"v"), Duration::from_secs(60));
+        cache.insert(
+            "k".into(),
+            Bytes::from_static(b"v"),
+            Duration::from_secs(60),
+        );
         assert!(cache.get("k").is_some());
         assert_eq!(cache.bytes_count(), 1);
 
@@ -1927,13 +1930,16 @@ mod tests {
 
         // Stranger: no CORS header, so the browser refuses the response.
         let mut request = Request::new(axum::body::Body::empty());
-        request
-            .headers_mut()
-            .insert(header::ORIGIN, HeaderValue::from_static("https://evil.test"));
+        request.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.test"),
+        );
         let response = add_cors(&cors, &request, Response::new(axum::body::Body::empty()));
-        assert!(!response
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
 
         // Empty allow-list means "any origin": no CORS headers at all.
         let open = Cors {
@@ -1945,9 +1951,11 @@ mod tests {
             HeaderValue::from_static("https://ui.example.com"),
         );
         let response = add_cors(&open, &request, Response::new(axum::body::Body::empty()));
-        assert!(!response
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
     }
 
     #[test]
@@ -1969,15 +1977,25 @@ mod tests {
         assert!(cache_control("/v1/genre/x").starts_with("public, max-age=900"));
         assert!(cache_control("/v1/album/x").starts_with("public, max-age=300"));
         assert!(cache_control("/v1/track/x/credits").starts_with("public, max-age=1800"));
-        assert_eq!(cache_control("/v1/track/x/recommendations").starts_with("public, max-age=300"), true);
-        assert_eq!(cache_control("/v1/track/x/related").starts_with("public, max-age=300"), true);
+        assert_eq!(
+            cache_control("/v1/track/x/recommendations").starts_with("public, max-age=300"),
+            true
+        );
+        assert_eq!(
+            cache_control("/v1/track/x/related").starts_with("public, max-age=300"),
+            true
+        );
     }
 
     #[test]
     fn cache_hits_expires_and_stays_bounded() {
         let cache = Cache::default();
 
-        cache.insert("hit".into(), Bytes::from_static(b"ok"), Duration::from_secs(60));
+        cache.insert(
+            "hit".into(),
+            Bytes::from_static(b"ok"),
+            Duration::from_secs(60),
+        );
         assert_eq!(cache.get("hit").as_deref(), Some(b"ok".as_slice()));
 
         cache.insert("gone".into(), Bytes::from_static(b"x"), Duration::ZERO);

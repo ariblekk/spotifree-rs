@@ -23,13 +23,8 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS saved_items (
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         kind TEXT NOT NULL, item_id TEXT NOT NULL, metadata TEXT NOT NULL, added_at INTEGER NOT NULL,
-        PRIMARY KEY(user_id,kind,item_id));
-        CREATE TABLE IF NOT EXISTS commands (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
-        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        device_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-        revision INTEGER NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS commands_device ON commands(device_id,seq);")
+        PRIMARY KEY(user_id,kind,item_id));")
+    // Legacy commands tables are left untouched; retired queues are never read or executed.
 }
 
 pub(super) fn image(value: &Value) -> Result<(), ApiError> {
@@ -67,6 +62,16 @@ fn album(data: &Value) -> ApiResult {
         json!({"id":id,"uri":format!("spotify:album:{id}"),"name":name,"artists":artists,"image":data["image"]}),
     )
 }
+fn artist(data: &Value) -> ApiResult {
+    let id = text(data, "id", 22)?;
+    if id.len() != 22 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(bad("invalid Spotify artist ID"));
+    }
+    let name = text(data, "name", 300)?;
+    image(&data["image"])?;
+    // ponytail: Spotify artist snapshots only; add source-aware IDs when another artist catalogue is needed.
+    Ok(json!({"id":id,"uri":format!("spotify:artist:{id}"),"name":name,"image":data["image"]}))
+}
 fn playlist_metadata(input: &Value) -> ApiResult {
     let mut fields = json!({});
     if input.get("name").is_some() {
@@ -92,12 +97,11 @@ pub(super) fn dispatch(
     method: &str,
     path: &str,
     user: &str,
-    device: &str,
     input: &Value,
     limit: i64,
     offset: i64,
 ) -> Option<ApiResult> {
-    if matches!(path, "/v1/me/tracks" | "/v1/me/albums") {
+    if matches!(path, "/v1/me/tracks" | "/v1/me/albums" | "/v1/me/artists") {
         return Some(collection(db, method, path, user, input, limit, offset));
     }
     if path == "/v1/me/stats" {
@@ -110,9 +114,10 @@ pub(super) fn dispatch(
         return Some(device_update(db, method, user, id, input));
     }
     if path == "/v1/me/player/commands" || path.starts_with("/v1/me/player/commands/") {
-        return Some(commands(
-            db, method, path, user, device, input, limit, offset,
-        ));
+        return Some(Err(ApiError(
+            StatusCode::GONE,
+            "remote commands retired; use /v1/me/player/device to transfer playback",
+        )));
     }
     None
 }
@@ -125,10 +130,10 @@ fn collection(
     limit: i64,
     offset: i64,
 ) -> ApiResult {
-    let kind = if path.ends_with("tracks") {
-        "track"
-    } else {
-        "album"
+    let kind = match path {
+        "/v1/me/tracks" => "track",
+        "/v1/me/artists" => "artist",
+        _ => "album",
     };
     match method {
         "GET" => {
@@ -142,10 +147,10 @@ fn collection(
             Ok(json!({"items":items,"limit":limit,"offset":offset}))
         }
         "PUT" => {
-            let data = if kind == "track" {
-                track(&input[kind])?
-            } else {
-                album(&input[kind])?
+            let data = match kind {
+                "track" => track(&input[kind])?,
+                "artist" => artist(&input[kind])?,
+                _ => album(&input[kind])?,
             };
             db.execute("INSERT INTO saved_items VALUES(?,?,?,?,?) ON CONFLICT(user_id,kind,item_id) DO UPDATE SET metadata=excluded.metadata",params![user,kind,data["id"].as_str(),data.to_string(),now()])?;
             Ok(json!({"ok":true}))
@@ -360,116 +365,4 @@ fn device_update(
     }
     tx.commit()?;
     Ok(json!({"ok":true}))
-}
-
-pub(super) fn pending(
-    db: &Connection,
-    user: &str,
-    device: &str,
-    limit: i64,
-    offset: i64,
-) -> ApiResult {
-    let mut stmt=db.prepare("SELECT c.id,c.payload,c.revision,c.created_at FROM commands c JOIN playback p ON p.user_id=c.user_id AND p.device_id=c.device_id WHERE c.user_id=? AND c.device_id=? AND c.created_at> ? ORDER BY c.seq LIMIT ? OFFSET ?")?;
-    let values = stmt
-        .query_map(params![user, device, now() - 60, limit, offset], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let items=values.into_iter().map(|(id,payload,revision,created)|Ok(json!({"id":id,"command":serde_json::from_str::<Value>(&payload).map_err(|_|bad("stored command invalid"))?,"revision":revision,"created_at":created}))).collect::<Result<Vec<_>,ApiError>>()?;
-    Ok(json!({"items":items,"limit":limit,"offset":offset}))
-}
-fn commands(
-    db: &mut Connection,
-    method: &str,
-    path: &str,
-    user: &str,
-    device: &str,
-    input: &Value,
-    limit: i64,
-    offset: i64,
-) -> ApiResult {
-    if method == "GET" {
-        return pending(db, user, device, limit, offset);
-    }
-    if method == "DELETE" {
-        let id = path
-            .strip_prefix("/v1/me/player/commands/")
-            .filter(|s| identifier(s))
-            .ok_or_else(missing)?;
-        if db.execute(
-            "DELETE FROM commands WHERE id=? AND user_id=? AND device_id=?",
-            params![id, user, device],
-        )? == 0
-        {
-            return Err(missing());
-        }
-        return Ok(json!({"ok":true}));
-    }
-    let kind = text(input, "type", 16)?;
-    let value = match kind {
-        "play" | "pause" | "next" | "previous" => Value::Null,
-        "seek" => json!(
-            input["value"]
-                .as_u64()
-                .filter(|n| *n <= 86_400_000)
-                .ok_or_else(|| bad("seek value must be milliseconds"))?
-        ),
-        "volume" => json!(
-            input["value"]
-                .as_f64()
-                .filter(|n| *n >= 0.0 && *n <= 1.0)
-                .ok_or_else(|| bad("volume value must be 0..1"))?
-        ),
-        "shuffle" => json!(
-            input["value"]
-                .as_bool()
-                .ok_or_else(|| bad("shuffle value must be boolean"))?
-        ),
-        "repeat" => json!(
-            input["value"]
-                .as_str()
-                .filter(|s| matches!(*s, "off" | "track" | "context"))
-                .ok_or_else(|| bad("repeat must be off, track or context"))?
-        ),
-        _ => return Err(bad("unsupported command type")),
-    };
-    let revision = input["revision"]
-        .as_i64()
-        .filter(|n| *n >= 0)
-        .ok_or_else(|| bad("revision required"))?;
-    let tx = db.transaction()?;
-    let active: Option<String> = tx
-        .query_row(
-            "SELECT device_id FROM playback WHERE user_id=? AND revision=?",
-            params![user, revision],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let target = active.ok_or_else(conflict)?;
-    let online: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires_at>? AND last_seen>=?)",params![target,user,now(),now()-60],|r|r.get(0))?;
-    if !online {
-        return Err(bad("active device is offline"));
-    }
-    tx.execute("DELETE FROM commands WHERE created_at<=?", [now() - 60])?;
-    let count: i64 = tx.query_row(
-        "SELECT count(*) FROM commands WHERE user_id=?",
-        [user],
-        |r| r.get(0),
-    )?;
-    if count >= 50 {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "command queue full",
-        ));
-    }
-    let id = random_id()?;
-    tx.execute("INSERT INTO commands(id,user_id,device_id,revision,payload,created_at) VALUES(?,?,?,?,?,?)",params![id,user,target,revision,json!({"type":kind,"value":value}).to_string(),now()])?;
-    tx.commit()?;
-    Ok(json!({"id":id,"device_id":target,"revision":revision}))
 }

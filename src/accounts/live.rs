@@ -8,12 +8,24 @@ async fn snapshot(store: Arc<Store>, token: String) -> ApiResult {
         .try_acquire_owned()
         .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "storage busy; retry later"))?;
     tokio::task::spawn_blocking(move || {
-        let _permit=permit;
-        let mut db=store.db.lock().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"storage unavailable"))?;
-        let (user,device)=authenticate(&db,&token)?;
-        let state=dispatch(&mut db,"GET","/v1/me/player",Some(&token),json!({}),Page::default())?;
-        Ok(json!({"user_id":user,"player":state,"commands":library::pending(&db,&user,&device,50,0)?["items"]}))
-    }).await.map_err(|_|ApiError(StatusCode::INTERNAL_SERVER_ERROR,"storage task failed"))?
+        let _permit = permit;
+        let mut db = store
+            .db
+            .lock()
+            .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable"))?;
+        let (user, _) = authenticate(&db, &token)?;
+        let state = dispatch(
+            &mut db,
+            "GET",
+            "/v1/me/player",
+            Some(&token),
+            json!({}),
+            Page::default(),
+        )?;
+        Ok(json!({"user_id":user,"player":state}))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage task failed"))?
 }
 
 pub(super) async fn events(

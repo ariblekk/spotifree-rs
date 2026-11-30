@@ -9,9 +9,9 @@ use argon2::{
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, OriginalUri, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, OriginalUri, Query, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -22,6 +22,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "accounts/auth.rs"]
+mod auth;
 #[path = "accounts/library.rs"]
 mod library;
 #[path = "accounts/live.rs"]
@@ -32,7 +34,8 @@ mod minio;
 pub struct Store {
     db: Mutex<Connection>,
     jobs: Arc<tokio::sync::Semaphore>,
-    auth_attempts: Mutex<Vec<Instant>>,
+    auth_attempts: Mutex<auth::Attempts>,
+    trusted_proxies: Vec<std::net::IpAddr>,
     events: tokio::sync::broadcast::Sender<String>,
     streams: Arc<tokio::sync::Semaphore>,
     minio: Option<minio::Minio>,
@@ -49,7 +52,13 @@ impl From<rusqlite::Error> for ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, axum::Json(json!({"error": self.1}))).into_response()
+        let mut response = (self.0, axum::Json(json!({"error": self.1}))).into_response();
+        if self.0 == StatusCode::TOO_MANY_REQUESTS && self.1 == auth::LIMITED {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, "60".parse().unwrap());
+        }
+        response
     }
 }
 fn bad(message: &'static str) -> ApiError {
@@ -151,7 +160,8 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             jobs: Arc::new(tokio::sync::Semaphore::new(4)),
-            auth_attempts: Mutex::new(Vec::new()),
+            auth_attempts: Mutex::new(auth::Attempts::default()),
+            trusted_proxies: auth::trusted_proxies(),
             events: tokio::sync::broadcast::channel(256).0,
             streams: Arc::new(tokio::sync::Semaphore::new(256)),
             minio: minio::Minio::from_env(),
@@ -188,6 +198,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(store: Arc<Store>) -> Router<S> 
         .route("/v1/me/player/device", put(handle))
         .route("/v1/me/tracks", get(handle).put(handle).delete(handle))
         .route("/v1/me/albums", get(handle).put(handle).delete(handle))
+        .route("/v1/me/artists", get(handle).put(handle).delete(handle))
         .route("/v1/me/stats", get(handle))
         .route("/v1/me/playlists/{id}/tracks/reorder", put(handle))
         .route(
@@ -225,6 +236,7 @@ pub fn known_path(path: &str) -> bool {
             | "/v1/me/player/device"
             | "/v1/me/tracks"
             | "/v1/me/albums"
+            | "/v1/me/artists"
             | "/v1/me/stats"
             | "/v1/me/events"
             | "/v1/me/player/commands"
@@ -267,14 +279,10 @@ async fn handle(
     method: Method,
     OriginalUri(uri): OriginalUri,
     Query(page): Query<Page>,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<axum::Json<Value>, ApiError> {
-    let permit = store
-        .jobs
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "storage busy; retry later"))?;
     let path = uri.path().to_string();
     let token = bearer(&headers);
     let input = if body.is_empty() {
@@ -291,16 +299,25 @@ async fn handle(
             .auth_attempts
             .lock()
             .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable"))?;
-        attempts.retain(|time| time.elapsed() < Duration::from_secs(60));
-        // ponytail: process-wide auth ceiling; add per-IP limits at the trusted reverse proxy for public hosting.
-        if attempts.len() >= 30 {
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many login attempts; wait one minute",
-            ));
+        let peer = peer
+            .ok_or(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "client address unavailable",
+            ))?
+            .0
+            .0;
+        let ip = auth::client_ip(peer.ip(), &headers, &store.trusted_proxies);
+        let time = Instant::now();
+        attempts.check(format!("ip:{ip}"), 30, time)?;
+        if path == "/v1/auth/login" {
+            attempts.check(format!("login:{}", username(&input)?), 10, time)?;
         }
-        attempts.push(Instant::now());
     }
+    let permit = store
+        .jobs
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "storage busy; retry later"))?;
     let store_bg = store.clone();
     let (result, cleanup_key) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -350,6 +367,17 @@ fn text<'a>(data: &'a Value, field: &str, max: usize) -> Result<&'a str, ApiErro
         .and_then(Value::as_str)
         .filter(|v| !v.trim().is_empty() && v.len() <= max && !v.chars().any(char::is_control))
         .ok_or_else(|| bad("missing or invalid text field"))
+}
+fn username(input: &Value) -> Result<String, ApiError> {
+    let value = text(input, "username", 32)?.to_ascii_lowercase();
+    if value.len() < 3
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(bad("username must be 3-32 letters, digits, or underscores"));
+    }
+    Ok(value)
 }
 fn identifier(value: &str) -> bool {
     !value.is_empty()
@@ -517,14 +545,7 @@ fn dispatch_with_cleanup(
     cleanup_key: &mut Option<String>,
 ) -> ApiResult {
     if path == "/v1/auth/register" || path == "/v1/auth/login" {
-        let username = text(&input, "username", 32)?.to_ascii_lowercase();
-        if username.len() < 3
-            || !username
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return Err(bad("username must be 3-32 letters, digits, or underscores"));
-        }
+        let username = username(&input)?;
         let password = text(&input, "password", 128)?;
         if password.len() < 12 {
             return Err(bad("password must be 12-128 bytes"));
@@ -591,8 +612,7 @@ fn dispatch_with_cleanup(
     )?;
     let limit = page.limit.unwrap_or(20).clamp(1, 100) as i64;
     let offset = page.offset.unwrap_or(0).min(100_000) as i64;
-    if let Some(result) = library::dispatch(db, method, path, &user, &device, &input, limit, offset)
-    {
+    if let Some(result) = library::dispatch(db, method, path, &user, &input, limit, offset) {
         return result;
     }
     match (method, path) {
@@ -775,7 +795,6 @@ fn dispatch_with_cleanup(
                     return Err(bad("target device is offline or not yours"));
                 }
                 if tx.execute("UPDATE playback SET device_id=?,revision=revision+1,updated_at=? WHERE user_id=? AND revision=?",params![target,now(),user,revision])? != 1 { return Err(conflict()); }
-                tx.execute("DELETE FROM commands WHERE user_id=?", [&user])?;
             } else {
                 let state = &input["state"];
                 let metadata = track(&state["track"])?;
@@ -1001,7 +1020,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
         let client = reqwest::Client::new();
         assert_eq!(
@@ -1045,6 +1069,48 @@ mod tests {
         assert_eq!(profile["username"], "http_test");
         assert_eq!(profile["name"], "Ari Haryanto");
         let token = login["token"].as_str().unwrap();
+        for method in [Method::GET, Method::PUT, Method::DELETE] {
+            assert_eq!(
+                client
+                    .request(method, format!("{base}/v1/me/artists"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let artist = json!({"id":"06HL4z0CvFAxyc27GXpf02","name":"Taylor Swift"});
+        client
+            .put(format!("{base}/v1/me/artists"))
+            .bearer_auth(token)
+            .json(&json!({"artist":artist}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let artists: Value = client
+            .get(format!("{base}/v1/me/artists?limit=1&offset=0"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(artists["items"][0]["artist"]["id"], artist["id"]);
+        client
+            .delete(format!("{base}/v1/me/artists"))
+            .bearer_auth(token)
+            .json(&json!({"id":artist["id"]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
         let updated: Value = client
             .patch(format!("{base}/v1/me"))
             .bearer_auth(token)

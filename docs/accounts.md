@@ -17,13 +17,43 @@ ignore its WAL. Do not share the database over a network filesystem or between r
 Use HTTPS in production and restrict `ALLOWED_ORIGIN`. Public signup is enabled;
 apply request limits at the trusted reverse proxy. Restrict filesystem permissions
 on the database directory; all metadata, history, and password hashes are local
-sensitive data. Do not serve the data directory as frontend assets. There is also a process-wide
-30-attempt/minute login/signup ceiling and bounded blocking work. Passwords use
+sensitive data. Do not serve the data directory as frontend assets. Authentication
+attempts are limited per client IP (30/minute shared across login, signup, password
+change, and account deletion); login also allows 10/minute per normalized username,
+including unknown usernames and successful attempts. Limits are process-local fixed
+60-second windows, reset on restart, with bounded memory and blocking work. A limit
+returns `429` with `Retry-After: 60`; limiter capacity exhaustion returns `503`.
+Passwords use
 Argon2id; random bearer tokens are stored only as SHA-256 digests. Tokens expire
 30 days after login. Never put tokens in URLs or logs. All account/auth responses
 are `private, no-store`, including errors. Avoid browser localStorage for tokens.
 
+## Production security checklist
+
+- Terminate HTTPS at the reverse proxy; restrict direct backend access and set
+  `TRUSTED_PROXY_IPS` only for controlled proxies. `ALLOWED_ORIGIN` is a browser
+  restriction, not authentication or a firewall. Add edge limits for signup and uploads.
+- Use the production Compose non-root/read-only/capability restrictions. Protect
+  `.env` and the database directory with OS permissions; never log bearer tokens.
+  `.dockerignore` excludes env files, private-key files, and `.bak` files from builds.
+- Use a dedicated MinIO credential restricted to `avatars/*` in the avatar bucket.
+  Permit anonymous reads only, never anonymous writes or access to the MinIO console.
+  Serve uploads on a separate origin with correct image MIME types and `nosniff`.
+- Image validation is currently magic-byte-only. Full decoding, dimension limits,
+  and re-encoding remain a separate hardening task; do not claim uploads are sanitized.
+
 ## Authentication
+
+By default, limits use the TCP peer IP and ignore forwarded headers. Behind a reverse
+proxy, set `TRUSTED_PROXY_IPS` to a comma-separated list of exact proxy IP addresses
+(IPv4/IPv6, no CIDR). Only trusted peers may supply `X-Forwarded-For`; the chain is
+walked right-to-left until the first untrusted address. Invalid or duplicate headers
+fall back to the TCP peer. Configure proxies to overwrite the header or append the
+actual peer, and block direct access where appropriate. Never trust public client IPs
+or a shared/uncontrolled proxy. Empty/unset means no trusted proxies. Multiple users
+behind the same NAT share the IP budget; use edge protection for distributed abuse
+or multiple replicas. Wrong password and unknown username return the same `401` body
+and both take the Argon2 path. Registration still reports `409` for taken usernames.
 
 ```sh
 curl -X POST http://localhost:8080/v1/auth/register \
@@ -56,7 +86,7 @@ with their username as display name and `null` avatar fields.
 (`revoke_other_sessions: true`, pausing playback if another device owned it).
 `DELETE /v1/me` requires `{"password": "<current password>"}` and cascades all
 user data plus cleans up any MinIO-uploaded avatar. Both endpoints share the
-login/signup 30-attempt/minute ceiling.
+per-IP 30-attempt/minute authentication budget.
 
 ### Avatar uploads (self-hosted MinIO)
 
@@ -73,7 +103,12 @@ curl -X PUT http://localhost:8080/v1/me/avatar \
 ```
 
 Uploads accept raw PNG, JPEG, or WebP bytes (magic-byte verified, max 2 MiB; SVG
-rejected). Replacing, clearing (`DELETE /v1/me/avatar` or changing `avatar_url`
+rejected). Uploads retain a storage-work permit during the MinIO request and recheck
+the session inside the save transaction; revoked/expired sessions cannot commit an
+avatar, and their newly uploaded object is removed best-effort. Signed storage
+requests never follow redirects; configure the final MinIO API URL, without URL
+credentials, query parameters, or fragments. Image decoding/dimension checks are
+not implemented: magic bytes alone do not guarantee a valid image. Replacing, clearing (`DELETE /v1/me/avatar` or changing `avatar_url`
 via `PATCH /v1/me`), or deleting the account removes the previous MinIO object.
 
 ## Endpoints
@@ -179,7 +214,7 @@ of the same account. A client may select itself to take over a stale device.
 Polling has a handoff delay; this is not sample-accurate or guaranteed gapless
 playback. UI/player polling and YouTube integration still need implementing in clients.
 
-## Favorites, saved albums, statistics
+## Favorites, saved albums, favorite artists, statistics
 
 | Method | Path | Body / result |
 |---|---|---|
@@ -189,7 +224,18 @@ playback. UI/player polling and YouTube integration still need implementing in c
 | GET | `/v1/me/albums` | Paginated `{album, added_at}` saved albums |
 | PUT | `/v1/me/albums` | `{ "album": {"id":"<22-character Spotify ID>","name":"Album","artists":["Artist"],"image":null} }` |
 | DELETE | `/v1/me/albums` | `{ "id": "<album-id>" }` |
+| GET | `/v1/me/artists` | Paginated `{artist, added_at}` favorite artists, newest saved first |
+| PUT | `/v1/me/artists` | `{ "artist": {"id":"<22-character Spotify ID>","name":"Artist","image":null} }` → `{"ok":true}` |
+| DELETE | `/v1/me/artists` | `{ "id": "<artist-id>" }` → `{"ok":true}`, idempotent |
 | GET | `/v1/me/stats` | `{total_plays, top_tracks: [{track, play_count, last_played}], top_artists: [{name, play_count}], limit, offset}` |
+
+Favorite artists are local snapshots, not Spotify follows. IDs must be 22 ASCII
+alphanumeric characters; name is nonblank, at most 300 UTF-8 bytes with no control
+characters. Optional `image` is HTTPS (max 2048 bytes) or null. The backend adds
+`uri: "spotify:artist:<id>"` and never calls Spotify for these operations. Repeated
+PUT updates metadata without duplicating or changing `added_at`. GET accepts the
+usual limit/offset parameters. Collections are private per account, persist in
+SQLite, and cascade on account deletion. No schema migration is needed.
 
 All lists/statistics use the same limit/offset pagination. Stats count unique history
 events across all devices, not playback seconds. Artist counts use exact artist names
@@ -222,7 +268,7 @@ last committed request wins. No duplicate track IDs in a playlist.
 
 - `PATCH /v1/me/devices/{id}` with `{"name":"My PC"}` (1–80 bytes).
 - `DELETE /v1/me/devices/{id}` revokes that local session, including its bearer
-  token, pending commands, and streams. If it owned playback, pause state and
+  token and streams. If it owned playback, pause state and
   clear ownership. You may revoke your own session. Only owned devices are accessible.
 
 ## SSE push events
@@ -239,54 +285,36 @@ curl -N http://localhost:8080/v1/me/events -H 'Authorization: Bearer <local-toke
 Events: `sync` on connection/reconnection or server queue overflow; `change` after
 successful account mutations; `heartbeat` every 15 seconds; `revoked` then close
 on invalid/expired session; `retry` then close on storage pressure. Data is
-`{user_id, player: <snapshot>, commands: [<pending command>...]}`. Changes are
+`{user_id, player: <snapshot>}`. Changes are
 invalidation signals: refetch the relevant library/device/profile endpoints.
 Messages are isolated per user, not a global activity feed. Keepalive comments
 are sent every 10 seconds. Revocation is checked on each event/heartbeat.
 Reconnect with bounded backoff; always accept the initial full snapshot and refetch
-collections. There is no Last-Event-ID replay; SQLite state and unacknowledged
-commands are authoritative. Maximum 256 simultaneous streams per process.
+collections. There is no Last-Event-ID replay; SQLite state is authoritative.
+Maximum 256 simultaneous streams per process.
 
-## Remote commands (client executes audio)
+## Playback destination and local audio output
 
-`POST /v1/me/player/commands` from any device of the same account:
+Use `GET /v1/me/devices` to list account devices and `PUT /v1/me/player/device`
+to select an online playback destination. The selected client resumes the stored
+track/position; the previous owner must stop audio on ownership change. Transfer
+does not continuously advance the stored position: the active client must save it
+before handoff. If another device initiates transfer, it uses the last saved snapshot.
 
-```json
-{"revision":1,"type":"next"}
-```
+TWS, Bluetooth speakers, and the phone speaker are local OS audio outputs, not
+account sessions. Discover/select them with the client's platform audio routing
+facilities (browser support varies). No backend endpoint is needed for Bluetooth.
 
-Supported `type` / `value`:
+Remote command queues are retired: authenticated `GET`/`POST /v1/me/player/commands`
+and `DELETE /v1/me/player/commands/{id}` return `410 Gone`. Stop sending/polling or
+acknowledging commands; SSE data no longer contains `commands`. Legacy queue tables
+are retained but unused. Play/pause/seek run locally on the active client, which
+saves its resulting state via `PUT /v1/me/player`.
 
-| Type | Value |
-|---|---|
-| `play`, `pause`, `next`, `previous` | No value needed |
-| `seek` | Milliseconds, 0–86400000 |
-| `volume` | Number, 0–1 |
-| `shuffle` | Boolean |
-| `repeat` | `"off"`, `"track"`, `"context"` |
-
-Requires the latest playback revision and an online active device. Returns
-`{id, device_id, revision}`; enqueueing does not change playback revision/state.
-Commands expire after 60 seconds, with at most 50 pending per account. Handoff
-clears queued commands. No automatic POST retries: a retry creates a new command.
-The target receives commands via SSE or `GET /v1/me/player/commands` (paginated,
-FIFO, only commands addressed to the requesting device and current owner).
-Each command is `{id, command:{type,value}, revision, created_at}`.
-
-Client processes commands serially, deduplicates IDs, and verifies current ownership
-before execution. `revision` is the enqueue-time state, not a mandatory exact-match
-on every subsequent command (a batch can share a revision). Publish actual resulting
-state with the latest revision via `PUT /v1/me/player`, then acknowledge via
-`DELETE /v1/me/player/commands/{id}` using the target device's token. Only the target
-can ack. On a state conflict, refetch and stop if ownership changed. Commands can be
-redelivered until acknowledged: this is at-least-once delivery, not exactly-once
-execution; clients should persist processed IDs to avoid duplicate next/previous
-on reconnect/crash. The backend cannot guarantee audio effects across a client crash.
-
-Optional player snapshot fields `volume`, `shuffle`, `repeat` use the same values
-(defaults 1, false, `off` when omitted). Clients must send these on subsequent writes
+Optional player snapshot fields `volume` (0–1), `shuffle` (boolean), `repeat`
+(`off`, `track`, `context`) default to 1, false, `off` when omitted. Clients must send these on subsequent writes
 to preserve nondefault settings. UI/player integration is still client work.
 
 Errors: `400` invalid input, `401` invalid/expired local session, `404` missing or
-not-owned resource, `409` duplicate username or stale playback write, `429` bounded
+not-owned resource, `409` duplicate username or stale playback write, `410` retired remote commands, `429` bounded
 work/auth ceiling, `500` storage failure. No account call reaches Spotify.

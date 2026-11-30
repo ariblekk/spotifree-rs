@@ -20,6 +20,7 @@ services:
     environment:
       PORT: 8080
       DATABASE_PATH: /data/spotifree.db
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
       BIND: 0.0.0.0
       # Empty = allow any origin (origin check bypassed). Set a comma-separated
       # list like https://app.example.com to restrict cross-site callers.

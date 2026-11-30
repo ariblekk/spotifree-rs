@@ -7,6 +7,7 @@ services:
     environment:
       PORT: 8080
       DATABASE_PATH: /data/spotifree.db
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
       BIND: 0.0.0.0
       QRIS_BASE_URL: ${QRIS_BASE_URL:-https://qris.blek.my.id}
       QRIS_CLIENT_ID: ${QRIS_CLIENT_ID:-}

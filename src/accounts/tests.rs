@@ -221,7 +221,7 @@ fn collections_stats_order_and_devices_are_private() {
     assert!(track(&json!({"source":null,"id":"dQw4w9WgXcQ"})).is_err());
 }
 #[test]
-fn commands_target_owner_ack_expire_and_clear_on_handoff() {
+fn retired_commands_do_not_affect_device_handoff() {
     let store = Store::open(":memory:").unwrap();
     let mut db = store.db.lock().unwrap();
     let phone = login(&mut db, "alice");
@@ -229,7 +229,7 @@ fn commands_target_owner_ack_expire_and_clear_on_handoff() {
     let bob = login(&mut db, "bob");
     let p = phone["token"].as_str().unwrap();
     let c = pc["token"].as_str().unwrap();
-    let state = json!({"track":song("dQw4w9WgXcQ"),"youtube_id":"dQw4w9WgXcQ","position_ms":0,"playing":true,"queue":[],"volume":0.5,"shuffle":true,"repeat":"track"});
+    let state = json!({"track":song("dQw4w9WgXcQ"),"youtube_id":"dQw4w9WgXcQ","position_ms":12345,"playing":true,"queue":[],"volume":0.5,"shuffle":true,"repeat":"track"});
     call(
         &mut db,
         "PUT",
@@ -238,81 +238,39 @@ fn commands_target_owner_ack_expire_and_clear_on_handoff() {
         json!({"revision":0,"state":state}),
     )
     .unwrap();
-    for (kind, value) in [
-        ("play", Value::Null),
-        ("pause", Value::Null),
-        ("next", Value::Null),
-        ("previous", Value::Null),
-        ("seek", json!(1234)),
-        ("volume", json!(0.2)),
-        ("shuffle", json!(true)),
-        ("repeat", json!("context")),
+    for (method, path) in [
+        ("POST", "/v1/me/player/commands"),
+        ("GET", "/v1/me/player/commands"),
+        ("DELETE", "/v1/me/player/commands/old-command"),
     ] {
-        let command = call(
-            &mut db,
-            "POST",
-            "/v1/me/player/commands",
-            p,
-            json!({"revision":1,"type":kind,"value":value}),
-        )
-        .unwrap();
-        assert_eq!(command["device_id"], pc["device_id"]);
+        assert_eq!(
+            call(&mut db, method, path, p, json!({})).unwrap_err().0,
+            StatusCode::GONE
+        );
     }
-    assert_eq!(
-        call(&mut db, "GET", "/v1/me/player/commands", p, json!({})).unwrap()["items"],
-        json!([])
-    );
-    let commands = call(&mut db, "GET", "/v1/me/player/commands", c, json!({})).unwrap();
-    assert_eq!(commands["items"].as_array().unwrap().len(), 8);
-    let ack = format!(
-        "/v1/me/player/commands/{}",
-        commands["items"][0]["id"].as_str().unwrap()
-    );
-    assert!(call(&mut db, "DELETE", &ack, p, json!({})).is_err());
+    // Other accounts cannot receive playback ownership; stale transfers fail too.
     assert!(
         call(
             &mut db,
-            "DELETE",
-            &ack,
-            bob["token"].as_str().unwrap(),
-            json!({})
-        )
-        .is_err()
-    );
-    call(&mut db, "DELETE", &ack, c, json!({})).unwrap();
-    assert!(
-        call(
-            &mut db,
-            "POST",
-            "/v1/me/player/commands",
+            "PUT",
+            "/v1/me/player/device",
             p,
-            json!({"revision":0,"type":"next"})
+            json!({"revision":1,"device_id":bob["device_id"]})
         )
         .is_err()
     );
-    assert!(
+    assert_eq!(
         call(
             &mut db,
-            "POST",
-            "/v1/me/player/commands",
+            "PUT",
+            "/v1/me/player/device",
             p,
-            json!({"revision":1,"type":"volume","value":2})
+            json!({"revision":0,"device_id":phone["device_id"]})
         )
-        .is_err()
+        .unwrap_err()
+        .0,
+        StatusCode::CONFLICT
     );
-    db.execute("UPDATE commands SET created_at=0", []).unwrap();
-    assert_eq!(
-        call(&mut db, "GET", "/v1/me/player/commands", c, json!({})).unwrap()["items"],
-        json!([])
-    );
-    call(
-        &mut db,
-        "POST",
-        "/v1/me/player/commands",
-        p,
-        json!({"revision":1,"type":"next"}),
-    )
-    .unwrap();
     call(
         &mut db,
         "PUT",
@@ -321,9 +279,23 @@ fn commands_target_owner_ack_expire_and_clear_on_handoff() {
         json!({"revision":1,"device_id":phone["device_id"]}),
     )
     .unwrap();
+    let transferred = call(&mut db, "GET", "/v1/me/player", p, json!({})).unwrap();
+    assert_eq!(transferred["device_id"], phone["device_id"]);
+    let mut expected_state = state.clone();
+    expected_state["track"] = track(&expected_state["track"]).unwrap();
+    assert_eq!(transferred["state"], expected_state);
+    assert_eq!(transferred["revision"], 2);
     assert_eq!(
-        call(&mut db, "GET", "/v1/me/player/commands", c, json!({})).unwrap()["items"],
-        json!([])
+        call(
+            &mut db,
+            "PUT",
+            "/v1/me/player",
+            c,
+            json!({"revision":2,"state":state})
+        )
+        .unwrap_err()
+        .0,
+        StatusCode::CONFLICT
     );
     let revoke = format!("/v1/me/devices/{}", phone["device_id"].as_str().unwrap());
     call(&mut db, "DELETE", &revoke, c, json!({})).unwrap();
@@ -357,6 +329,136 @@ fn migration_preserves_legacy_playlist_order_and_metadata() {
     assert_eq!(description, "");
 }
 
+#[test]
+fn favorite_artists_are_validated_paginated_private_and_persistent() {
+    let path = std::env::temp_dir().join(format!("spotifree-artists-{}.db", random_id().unwrap()));
+    let id = "06HL4z0CvFAxyc27GXpf02";
+    let other_id = "1Xyo4u8uXC1ZmMpatF05PJ";
+    let token;
+    {
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let mut db = store.db.lock().unwrap();
+        let alice = login(&mut db, "alice");
+        let bob = login(&mut db, "bob");
+        token = alice["token"].as_str().unwrap().to_string();
+        let other = bob["token"].as_str().unwrap();
+        for body in [
+            json!({}),
+            json!({"artist":{"id":"bad","name":"Artist"}}),
+            json!({"artist":{"id":id,"name":"   "}}),
+            json!({"artist":{"id":id,"name":"Artist","image":"http://example.com/a.png"}}),
+        ] {
+            assert_eq!(
+                call(&mut db, "PUT", "/v1/me/artists", &token, body)
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        call(
+            &mut db,
+            "PUT",
+            "/v1/me/artists",
+            &token,
+            json!({"artist":{"id":id,"name":"Original"}}),
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE saved_items SET added_at=123 WHERE kind='artist'",
+            [],
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "PUT",
+            "/v1/me/artists",
+            &token,
+            json!({"artist":{"id":id,"name":"Updated","image":"https://example.com/a.png"}}),
+        )
+        .unwrap();
+        let saved = call(&mut db, "GET", "/v1/me/artists", &token, json!({})).unwrap();
+        assert_eq!(saved["items"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["items"][0]["added_at"], 123);
+        assert_eq!(saved["items"][0]["artist"]["name"], "Updated");
+        assert_eq!(
+            saved["items"][0]["artist"]["uri"],
+            format!("spotify:artist:{id}")
+        );
+        assert_eq!(
+            call(&mut db, "GET", "/v1/me/artists", other, json!({})).unwrap()["items"],
+            json!([])
+        );
+        call(&mut db, "DELETE", "/v1/me/artists", other, json!({"id":id})).unwrap();
+        call(
+            &mut db,
+            "PUT",
+            "/v1/me/artists",
+            &token,
+            json!({"artist":{"id":other_id,"name":"Another"}}),
+        )
+        .unwrap();
+        let page = dispatch(
+            &mut db,
+            "GET",
+            "/v1/me/artists",
+            Some(&token),
+            json!({}),
+            Page {
+                limit: Some(1),
+                offset: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["artist"]["id"], id);
+    }
+    {
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let mut db = store.db.lock().unwrap();
+        assert_eq!(
+            call(&mut db, "GET", "/v1/me/artists", &token, json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for _ in 0..2 {
+            call(
+                &mut db,
+                "DELETE",
+                "/v1/me/artists",
+                &token,
+                json!({"id":id}),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            call(&mut db, "GET", "/v1/me/artists", &token, json!({})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        call(
+            &mut db,
+            "DELETE",
+            "/v1/me",
+            &token,
+            json!({"password":"long-test-password"}),
+        )
+        .unwrap();
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM saved_items WHERE kind='artist'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 async fn next_event(response: &mut reqwest::Response, buffer: &mut String) -> String {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -374,9 +476,13 @@ async fn next_event(response: &mut reqwest::Response, buffer: &mut String) -> St
 #[tokio::test]
 async fn sse_pushes_changes_reconnects_and_closes_on_revoke() {
     let store = Arc::new(Store::open(":memory:").unwrap());
-    let (a, b) = {
+    let (a, b, pc) = {
         let mut db = store.db.lock().unwrap();
-        (login(&mut db, "alice"), login(&mut db, "bob"))
+        (
+            login(&mut db, "alice"),
+            login(&mut db, "bob"),
+            login(&mut db, "alice"),
+        )
     };
     let app: Router = router(store.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -454,17 +560,47 @@ async fn sse_pushes_changes_reconnects_and_closes_on_revoke() {
             .await
             .contains("event: change")
     );
+    for (method, path) in [
+        (Method::POST, "/v1/me/player/commands"),
+        (Method::GET, "/v1/me/player/commands"),
+        (Method::DELETE, "/v1/me/player/commands/old-command"),
+    ] {
+        assert_eq!(
+            client
+                .request(method, format!("{base}{path}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::GONE
+        );
+    }
+    let mut target_stream = client
+        .get(format!("{base}/v1/me/events"))
+        .bearer_auth(pc["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let mut target_buffer = String::new();
+    next_event(&mut target_stream, &mut target_buffer).await;
     client
-        .post(format!("{base}/v1/me/player/commands"))
+        .put(format!("{base}/v1/me/player/device"))
         .bearer_auth(token)
-        .json(&json!({"revision":1,"type":"pause"}))
+        .json(&json!({"revision":1,"device_id":pc["device_id"]}))
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
     let pushed = next_event(&mut stream, &mut buffer).await;
-    assert!(pushed.contains("pause") && pushed.contains("commands"));
+    assert!(pushed.contains(pc["device_id"].as_str().unwrap()));
+    assert!(!pushed.contains("commands"));
+    let target_event = next_event(&mut target_stream, &mut target_buffer).await;
+    assert!(
+        target_event.contains("event: change")
+            && target_event.contains(pc["device_id"].as_str().unwrap())
+    );
     let mut reconnect = client
         .get(format!("{base}/v1/me/events"))
         .bearer_auth(token)
@@ -472,7 +608,8 @@ async fn sse_pushes_changes_reconnects_and_closes_on_revoke() {
         .await
         .unwrap();
     let resync = next_event(&mut reconnect, &mut String::new()).await;
-    assert!(resync.contains("event: sync") && resync.contains("pause"));
+    assert!(resync.contains("event: sync") && resync.contains(pc["device_id"].as_str().unwrap()));
+    assert!(!resync.contains("commands"));
     client
         .delete(format!(
             "{base}/v1/me/devices/{}",
@@ -668,6 +805,122 @@ fn profile_avatar_fields_password_change_and_account_delete() {
 }
 
 #[tokio::test]
+async fn minio_rejects_ambiguous_endpoints_and_signed_redirects() {
+    for endpoint in [
+        "https://user:secret@example.com",
+        "https://example.com?x=1",
+        "https://example.com#x",
+    ] {
+        assert!(
+            minio::Minio::new(endpoint, "avatars", "key", "secret", "us-east-1", None).is_err()
+        );
+    }
+    let redirected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = Router::new()
+        .route(
+            "/avatars/probe",
+            axum::routing::any(|| async {
+                axum::response::Redirect::temporary("/redirect-target")
+            }),
+        )
+        .route(
+            "/redirect-target",
+            axum::routing::any({
+                let redirected = redirected.clone();
+                move || {
+                    redirected.store(true, std::sync::atomic::Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let minio =
+        minio::Minio::new(&endpoint, "avatars", "key", "secret", "us-east-1", None).unwrap();
+    assert_eq!(
+        minio
+            .put("probe", Bytes::from_static(b"data"), "image/png")
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::BAD_GATEWAY
+    );
+    minio.delete("probe").await;
+    assert!(!redirected.load(std::sync::atomic::Ordering::SeqCst));
+    task.abort();
+}
+
+#[tokio::test]
+async fn avatar_upload_rechecks_revoked_sessions_and_bounds_inflight_work() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mock = Router::new().fallback({
+        let (started, resume, deleted) = (started.clone(), resume.clone(), deleted.clone());
+        move |method: Method| {
+            let (started, resume, deleted) = (started.clone(), resume.clone(), deleted.clone());
+            async move {
+                if method == Method::PUT {
+                    started.notify_one();
+                    resume.notified().await;
+                } else if method == Method::DELETE {
+                    deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                StatusCode::OK
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mock_task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let minio =
+        minio::Minio::new(&endpoint, "avatars", "key", "secret", "us-east-1", None).unwrap();
+    let store = Arc::new(Store::open(":memory:").unwrap().with_minio(Some(minio)));
+    let account = login(&mut store.db.lock().unwrap(), "alice");
+    let app: Router = router(store.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/me/avatar", listener.local_addr().unwrap());
+    let api_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let upload = tokio::spawn(async move {
+        reqwest::Client::new()
+            .put(url)
+            .bearer_auth(account["token"].as_str().unwrap())
+            .body(b"\x89PNG\r\n\x1a\n1234".to_vec())
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    assert_eq!(store.jobs.available_permits(), 3);
+    store
+        .db
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM sessions", [])
+        .unwrap();
+    resume.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(3), upload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(deleted.load(std::sync::atomic::Ordering::SeqCst));
+    let avatar: Option<String> = store
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT avatar_url FROM users", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(avatar, None);
+    assert_eq!(store.jobs.available_permits(), 4);
+    api_task.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
 async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
     use std::collections::HashMap;
     // Image magic byte checks
@@ -778,7 +1031,14 @@ async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let api_task = tokio::spawn(async move { axum::serve(listener, router(store)).await.unwrap() });
+    let api_task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router(store).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
 
     // Reject SVG
     assert_eq!(

@@ -11,3 +11,14 @@ Dockerfile
 docker-compose.yml
 web/node_modules
 web/dist
+
+# Keep deployment secrets and local backups out of the build context.
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.bak

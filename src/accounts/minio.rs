@@ -67,8 +67,16 @@ impl Minio {
         }
         let parsed =
             reqwest::Url::parse(endpoint).map_err(|_| "MINIO_ENDPOINT must be a valid URL")?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err("MINIO_ENDPOINT must use http or https");
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(
+                "MINIO_ENDPOINT must use http or https without credentials, query, or fragment",
+            );
         }
         let host = match parsed.port() {
             Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or_default()),
@@ -88,6 +96,7 @@ impl Minio {
             None => format!("{endpoint}/{bucket}"),
         };
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| "failed to build HTTP client")?;
@@ -160,7 +169,12 @@ impl Minio {
                 ApiError(StatusCode::BAD_GATEWAY, "avatar storage upload failed")
             })?;
         if !resp.status().is_success() {
-            eprintln!("minio upload rejected: {}", resp.status());
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            eprintln!(
+                "minio upload rejected: {status} {}",
+                detail.chars().take(300).collect::<String>()
+            );
             return Err(ApiError(
                 StatusCode::BAD_GATEWAY,
                 "avatar storage upload failed",
@@ -182,7 +196,14 @@ impl Minio {
             .await
         {
             Ok(resp) if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND => {}
-            Ok(resp) => eprintln!("minio delete returned {}", resp.status()),
+            Ok(resp) => {
+                let status = resp.status();
+                let detail = resp.text().await.unwrap_or_default();
+                eprintln!(
+                    "minio delete returned {status} {}",
+                    detail.chars().take(300).collect::<String>()
+                );
+            }
             Err(err) => eprintln!("minio delete error: {err}"),
         }
     }
@@ -222,8 +243,8 @@ pub(super) async fn upload_avatar(
         .try_acquire_owned()
         .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "storage busy; retry later"))?;
     let store_auth = store.clone();
-    let user = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let token_save = token.clone();
+    let (user, permit) = tokio::task::spawn_blocking(move || {
         let db = store_auth
             .db
             .lock()
@@ -233,7 +254,7 @@ pub(super) async fn upload_avatar(
             "UPDATE sessions SET last_seen=? WHERE id=?",
             params![now(), device],
         )?;
-        Ok::<String, ApiError>(user)
+        Ok::<_, ApiError>((user, permit))
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage task failed"))??;
@@ -241,16 +262,7 @@ pub(super) async fn upload_avatar(
     let key = format!("avatars/{user}/{}.{ext}", random_id()?);
     let url = minio.put(&key, body, content_type).await?;
 
-    let permit = match store.jobs.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            minio.delete(&key).await;
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "storage busy; retry later",
-            ));
-        }
-    };
+    // Keep the permit through network I/O so slow storage cannot create unbounded uploads.
     let store_save = store.clone();
     let user_save = user.clone();
     let key_save = key.clone();
@@ -261,6 +273,10 @@ pub(super) async fn upload_avatar(
             .lock()
             .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable"))?;
         let tx = db.transaction()?;
+        let (authenticated_user, _) = authenticate(&tx, &token_save)?;
+        if authenticated_user != user_save {
+            return Err(unauthorized());
+        }
         let old_key: Option<String> = tx
             .query_row(
                 "SELECT avatar_key FROM users WHERE id=?",
