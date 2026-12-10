@@ -713,7 +713,7 @@ async fn track_credits(State(state): State<Arc<App>>, Path(id): Path<String>) ->
 /// provider lookup is cached and a visitor's IP never reaches it.
 ///
 /// The Spotify payload is read through the same cache entry as `/v1/track/{id}`,
-/// so loading a detail page costs no extra upstream call.
+/// so only the separate ISRC metadata lookup is needed on a lyrics cache miss.
 async fn track_lyrics(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     if !valid_id(&id) {
         return deny(StatusCode::BAD_REQUEST, "invalid track id");
@@ -740,7 +740,12 @@ async fn track_lyrics(State(state): State<Arc<App>>, Path(id): Path<String>) -> 
                 .await?;
 
             let union: serde_json::Value = serde_json::from_slice(&track).ok()?;
-            let hints = TrackHints::from_track_union(&union);
+            // getTrack omits the ISRC; a metadata miss must still allow LRCLIB.
+            let isrc = state.session.track_isrc(&id).await.unwrap_or_else(|error| {
+                eprintln!("track_isrc failed: {error}");
+                None
+            });
+            let hints = TrackHints::from_track_union(&union).with_isrc(isrc);
             let lyrics = state.lyrics.lyrics(&hints).await;
 
             Some(Bytes::from(
