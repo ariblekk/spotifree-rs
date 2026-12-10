@@ -16,6 +16,8 @@
 
 #[path = "accounts.rs"]
 mod accounts;
+#[path = "traffic.rs"]
+mod traffic;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -473,6 +475,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )))
             }),
         )
+        .route("/stats/requests", get(traffic::requests))
         .route("/healthz", get(health))
         // Liveness for restart policies; readiness (dependency state) is
         // `/healthz` above, which `/readyz` also answers.

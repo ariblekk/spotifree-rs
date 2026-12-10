@@ -1,5 +1,6 @@
 ---
 import "@/style.css";
+import TrafficFooter from "@/components/TrafficFooter.astro";
 
 interface Props {
   title: string;
@@ -63,6 +64,7 @@ const navLink = (href: string) =>
         </div>
       </header>
       <div class="flex-1"><slot /></div>
+      <TrafficFooter />
     </div>
   </body>
 </html>

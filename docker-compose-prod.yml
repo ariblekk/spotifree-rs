@@ -19,6 +19,9 @@ services:
     stop_grace_period: 15s
     environment:
       PORT: 8080
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CLOUDFLARE_ZONE_ID: ${CLOUDFLARE_ZONE_ID:-}
+      CLOUDFLARE_ANALYTICS_HOST: ${CLOUDFLARE_ANALYTICS_HOST:-blexsy.blek.my.id}
       DATABASE_PATH: /data/spotifree.db
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
       BIND: 0.0.0.0
@@ -39,6 +42,8 @@ services:
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
       MINIO_PUBLIC_URL: ${MINIO_PUBLIC_URL:-}
       MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CLOUDFLARE_ZONE_ID: ${CLOUDFLARE_ZONE_ID:-}
     # Loopback by default; set BIND_HOST=0.0.0.0 to expose directly. Behind a
     # Cloudflare Tunnel drop this block and rely on `expose`.
     ports:

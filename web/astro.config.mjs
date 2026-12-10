@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 ///   BACKEND_ORIGIN=http://192.168.1.20:8080 npm run dev
 const backend = process.env.BACKEND_ORIGIN ?? "http://127.0.0.1:8080";
 
-const rest = ["/v1", "/healthz"];
+const rest = ["/v1", "/healthz", "/stats/requests"];
 
 export default defineConfig({
   integrations: [react(), { name: "rust-csp", hooks: { "astro:build:done": writeCspHashes } }],

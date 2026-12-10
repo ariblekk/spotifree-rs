@@ -1,0 +1,36 @@
+<footer id="traffic-footer" hidden class="px-4 py-5 text-sm text-muted-foreground" title="Cloudflare estimate for the last 24 completed hours">
+  <div class="flex items-center justify-center gap-2">
+    <svg viewBox="0 0 72 16" width="72" height="16" aria-hidden="true" class="fill-primary">
+      {Array.from({ length: 24 }, (_, i) => <rect x={i * 3} y="16" width="2" height="0" />)}
+    </svg>
+    <span><strong class="text-foreground"></strong> API requests in the last day</span>
+  </div>
+</footer>
+
+<script>
+  import { apiUrl } from "@/lib/api";
+
+  async function showTraffic() {
+    const footer = document.querySelector<HTMLElement>("#traffic-footer");
+    if (!footer) return;
+    const response = await fetch(apiUrl("/stats/requests"));
+    if (!response.ok) return;
+    const { total, hourly } = await response.json();
+    if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(hourly) || hourly.length !== 24 ||
+        !hourly.every(n => Number.isSafeInteger(n) && n >= 0)) return;
+
+    const peak = Math.max(1, ...hourly);
+    footer.querySelectorAll("rect").forEach((bar, i) => {
+      const h = Math.ceil(16 * hourly[i] / peak);
+      bar.setAttribute("height", String(h));
+      bar.setAttribute("y", String(16 - h));
+    });
+    footer.querySelector("strong")!.textContent = new Intl.NumberFormat("en", {
+      notation: "compact", maximumFractionDigits: 1,
+    }).format(total);
+    footer.hidden = false;
+  }
+
+  // Optional metric: don't show a fake zero if analytics are offline.
+  void showTraffic().catch(() => {});
+</script>
