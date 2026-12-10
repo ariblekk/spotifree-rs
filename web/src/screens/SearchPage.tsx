@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "@/lib/router";
+import { Button } from "@/components/ui/button";
 import {
   Table,
   TableBody,
@@ -159,9 +160,12 @@ export default function SearchPage() {
     setStatus(`Searching for “${term}”…`);
 
     try {
-      const response = await fetch(apiUrl(`/v1/search?q=${encodeURIComponent(term)}`), {
-        signal: current.signal,
-      });
+      const response = await fetch(
+        apiUrl(`/v1/search?q=${encodeURIComponent(term)}`),
+        {
+          signal: current.signal,
+        },
+      );
       const body = (await response.json()) as SearchResults & {
         error?: string;
       };
@@ -258,6 +262,30 @@ export default function SearchPage() {
           />
         </div>
       </form>
+
+      <div
+        role="group"
+        aria-labelledby="quick-search-label"
+        className="mt-4 flex flex-wrap items-center gap-2"
+      >
+        <span id="quick-search-label" className="text-sm text-muted-foreground">
+          Quick search
+        </span>
+        {["Ari Haryanto", "Pop Indonesia", "Dangdut", "K-pop", "Lo-fi"].map(
+          (term) => (
+            <Button
+              key={term}
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setQuery(term)}
+              disabled={query === term}
+            >
+              {term}
+            </Button>
+          ),
+        )}
+      </div>
 
       <div
         className="mt-3.5 flex gap-x-[26px] overflow-x-auto pb-1 whitespace-nowrap max-sm:gap-x-4 max-[400px]:gap-x-3"
@@ -358,7 +386,10 @@ export default function SearchPage() {
                           </span>
                         </div>
                       ) : (
-                        <span className="block truncate" title={column.value(item)}>
+                        <span
+                          className="block truncate"
+                          title={column.value(item)}
+                        >
                           {column.value(item)}
                         </span>
                       )}
