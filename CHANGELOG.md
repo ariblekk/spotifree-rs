@@ -5,6 +5,17 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `GET /v1/track/{id}/lyrics` resolves lyrics server-side (lrc.red by ISRC, then
+  LRCLIB) and caches them for 6 hours. The UI calls it instead of reaching the
+  providers from the browser, so a visitor's IP no longer reaches them.
+- `GET /v1/me/export` returns the account's profile, playlists, history, saved
+  items, device sessions and playback state as one JSON document, without secrets.
+- `GET /openapi.json` publishes an OpenAPI 3.1 description of every endpoint.
+- `GET /livez` (process only) and `/readyz` (upstream readiness) split what
+  `/healthz` conflated, so a restart policy is not tied to Spotify being reachable.
+
 ### Changed
 
 - UI build moved from Vite to Astro (static output). Routes are file-based under

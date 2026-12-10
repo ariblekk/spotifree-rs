@@ -35,7 +35,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
-use spotifree_rs::{SearchResults, Session};
+use spotifree_rs::{Provider, SearchResults, Session, TrackExtras, TrackHints};
 use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -60,6 +60,8 @@ const TTL_TRACK: Duration = Duration::from_secs(120);
 const TTL_COLLECTION: Duration = Duration::from_secs(300);
 const TTL_RECOMMENDATIONS: Duration = Duration::from_secs(300);
 const TTL_CREDITS: Duration = Duration::from_secs(1800);
+/// Lyrics are keyed by a track that does not change its words; edits are rare.
+const TTL_LYRICS: Duration = Duration::from_secs(6 * 3600);
 /// Charts update a few times a day at most, so they can be cached harder.
 const TTL_CHARTS: Duration = Duration::from_secs(900);
 
@@ -321,6 +323,8 @@ impl Drop for InFlightGuard<'_> {
 struct App {
     /// Shared and internally synchronized: queries run concurrently.
     session: Session,
+    /// Lyrics come from public providers, not Spotify; one client for the pool.
+    lyrics: Provider,
     cache: Cache,
     config: Config,
     /// Bills the gateway already settled (`qris_id` → transaction id), so the
@@ -402,6 +406,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let session = Session::new().await?;
     let state = Arc::new(App {
         session,
+        lyrics: Provider::new(),
         cache: Cache::default(),
         config,
         paid: Mutex::new(HashMap::new()),
@@ -442,6 +447,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/genre/{id}", get(genre_detail))
         .route("/v1/track/{id}", get(track_detail))
         .route("/v1/track/{id}/credits", get(track_credits))
+        .route("/v1/track/{id}/lyrics", get(track_lyrics))
         .route("/v1/track/{id}/recommendations", get(track_recommendations))
         .route("/v1/track/{id}/related", get(track_recommendations))
         .route("/v1/album/{id}", get(album_detail))
@@ -454,6 +460,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/donate/qris/{id}/cancel", post(donate_cancel))
         .route("/v1/donate/webhook", post(donate_webhook))
         .route("/healthz", get(health))
+        // Liveness for restart policies; readiness (dependency state) is
+        // `/healthz` above, which `/readyz` also answers.
+        .route("/livez", get(livez))
+        .route("/readyz", get(health))
         // Pre-SPA URLs, still linked from bookmarks and notes.
         .route("/index.html", get(legacy_page))
         .route("/detail.html", get(legacy_page))
@@ -527,6 +537,13 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
+}
+
+/// Liveness only: the process answers HTTP. Dependency health belongs to
+/// `/healthz` (also `/readyz`), so a restart policy does not recycle a container
+/// over an upstream outage it could ride out.
+async fn livez() -> StatusCode {
+    StatusCode::OK
 }
 
 /// Liveness plus the state that explains a `502`. `ok` tracks whether a usable
@@ -669,6 +686,56 @@ async fn track_credits(State(state): State<Arc<App>>, Path(id): Path<String>) ->
                     None
                 }
             }
+        })
+        .await;
+
+    match fetched {
+        Some(body) => json_body(body),
+        None => deny(StatusCode::BAD_GATEWAY, "upstream request failed"),
+    }
+}
+
+/// Lyrics for a track, resolved server-side instead of from the browser, so the
+/// provider lookup is cached and a visitor's IP never reaches it.
+///
+/// The Spotify payload is read through the same cache entry as `/v1/track/{id}`,
+/// so loading a detail page costs no extra upstream call.
+async fn track_lyrics(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    if !valid_id(&id) {
+        return deny(StatusCode::BAD_REQUEST, "invalid track id");
+    }
+
+    let key = format!("lyrics:{id}");
+
+    let fetched = state
+        .cache
+        .get_or_fetch(key, TTL_LYRICS, async {
+            let track = state
+                .cache
+                .get_or_fetch(format!("track:{id}"), TTL_TRACK, async {
+                    match state.session.track(&id).await {
+                        Ok(data) => {
+                            Some(Bytes::from(serde_json::to_vec(&data).unwrap_or_default()))
+                        }
+                        Err(error) => {
+                            eprintln!("getTrack failed: {error}");
+                            None
+                        }
+                    }
+                })
+                .await?;
+
+            let union: serde_json::Value = serde_json::from_slice(&track).ok()?;
+            let hints = TrackHints::from_track_union(&union);
+            let lyrics = state.lyrics.lyrics(&hints).await;
+
+            Some(Bytes::from(
+                serde_json::to_vec(&TrackExtras {
+                    isrc: hints.isrc,
+                    lyrics,
+                })
+                .unwrap_or_default(),
+            ))
         })
         .await;
 
@@ -1591,7 +1658,7 @@ async fn add_security_headers(request: Request, next: Next) -> Response {
              style-src 'self'; font-src 'self'; \
              script-src 'self'; \
              frame-src https://www.youtube-nocookie.com; \
-             connect-src 'self' https://lrc.red https://lrclib.net; base-uri 'none'; form-action 'self'",
+             connect-src 'self'; base-uri 'none'; form-action 'self'",
         ),
     );
     response
@@ -1777,6 +1844,7 @@ mod tests {
         assert!(reject_unknown_api("/v1/me/top/artists").is_some());
         assert!(reject_unknown_api("/v1/me/other").is_some());
         assert!(reject_unknown_api("/v1/track/abc/credits").is_none());
+        assert!(reject_unknown_api("/v1/track/abc/lyrics").is_none());
         assert!(reject_unknown_api("/v1/track/abc/recommendations").is_none());
         assert!(reject_unknown_api("/v1/artist/abc/discography").is_none());
         assert!(reject_unknown_api("/v1/album/abc").is_none());

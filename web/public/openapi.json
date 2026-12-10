@@ -1,0 +1,942 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "spotifree-rs",
+    "version": "0.1.0",
+    "description": "Catalogue endpoints are public and need no key. Account endpoints use a bearer token from `/v1/auth/login`.\n\nDetail endpoints return Spotify's own payload as-is, so their schemas are left open. Every error is `{\"error\": \"...\"}`: `400` bad params, `401` missing or expired token, `404` unknown path, `502` upstream failure.",
+    "license": { "name": "MIT" }
+  },
+  "servers": [{ "url": "http://localhost:8080", "description": "Local `cargo run -- serve`" }],
+  "tags": [
+    { "name": "catalogue", "description": "Public Spotify metadata, cached in-process" },
+    { "name": "accounts", "description": "Local SQLite accounts, no Spotify token involved" },
+    { "name": "donate", "description": "QRIS donation flow" },
+    { "name": "ops", "description": "Health probes" }
+  ],
+  "paths": {
+    "/v1/search": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Search tracks, artists, albums and playlists",
+        "parameters": [
+          { "name": "q", "in": "query", "required": true, "schema": { "type": "string", "maxLength": 120 } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } },
+          {
+            "name": "type",
+            "in": "query",
+            "description": "Comma-separated section filter.",
+            "schema": { "type": "string", "example": "track,album" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "Sections requested by `type`; unknown values keep everything.", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "502": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/search/suggest": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Search suggestion chips",
+        "parameters": [{ "name": "q", "in": "query", "schema": { "type": "string", "maxLength": 120 } }],
+        "responses": { "200": { "description": "Suggestion payload", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/browse": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Browse / explore categories",
+        "responses": {
+          "200": {
+            "description": "Category list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": "string" },
+                      "title": { "type": "string" },
+                      "color": { "type": "string" },
+                      "image_url": { "type": "string", "format": "uri" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/genre/{id}": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Curated genre page",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Sections: playlists, releases, subgenres", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/charts/{country}": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Ranked charts for a market",
+        "parameters": [
+          { "name": "country", "in": "path", "required": true, "schema": { "type": "string", "enum": ["id", "global"] } },
+          { "name": "top", "in": "query", "schema": { "type": "string", "enum": ["daily", "alltime"], "default": "daily" } }
+        ],
+        "responses": {
+          "200": { "description": "50 rows plus `trending`, `popular_albums`, `popular_artists`", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "400": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/charts": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Charts for the configured market",
+        "responses": { "200": { "description": "Same shape as `/v1/charts/{country}`", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/track/{id}": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Track detail",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": {
+          "200": { "description": "pathfinder `trackUnion` payload, passed through", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "502": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/track/{id}/credits": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Contributors and sources for a track",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": {
+          "200": {
+            "description": "Credits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "contributors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": { "type": "string" },
+                          "role": { "type": "string" },
+                          "roleGroup": { "type": ["string", "null"] },
+                          "uri": { "type": ["string", "null"] }
+                        }
+                      }
+                    },
+                    "sources": { "type": "array", "items": { "type": "string" } }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "502": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/track/{id}/lyrics": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Lyrics for a track",
+        "description": "Resolved server-side from lrc.red (keyed by ISRC) with LRCLIB as fallback, then cached for 6 hours. A miss is `lyrics: null`, never an error.",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": {
+          "200": {
+            "description": "Track extras",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "isrc": { "type": ["string", "null"] },
+                    "lyrics": {
+                      "oneOf": [{ "$ref": "#/components/schemas/Lyrics" }, { "type": "null" }]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "502": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/track/{id}/recommendations": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Recommended tracks",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": { "200": { "description": "Recommendation payload", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/track/{id}/related": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Alias of `/recommendations`",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": { "200": { "description": "Recommendation payload", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/album/{id}": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Album detail with the full track list",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": { "200": { "description": "pathfinder `albumUnion` payload", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/artist/{id}": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Artist profile with discography",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": { "200": { "description": "pathfinder `artistUnion` payload", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/artist/{id}/discography": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Artist releases, paged",
+        "parameters": [
+          { "$ref": "#/components/parameters/Id" },
+          { "name": "type", "in": "query", "schema": { "type": "string", "enum": ["all", "album", "single", "compilation"] } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 50 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0 } }
+        ],
+        "responses": { "200": { "description": "Release page", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/playlist/{id}": {
+      "get": {
+        "tags": ["catalogue"],
+        "summary": "Playlist detail, up to 1000 items",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": { "200": { "description": "pathfinder `playlistV2` payload", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/auth/register": {
+      "post": {
+        "tags": ["accounts"],
+        "summary": "Create a local account",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["username", "password", "device_name"],
+                "properties": {
+                  "username": { "type": "string", "description": "3-32 ASCII letters, digits or underscores", "example": "alice" },
+                  "password": { "type": "string", "description": "12-128 bytes", "example": "a-long-unique-password" },
+                  "device_name": { "type": "string", "maxLength": 80, "example": "Phone" },
+                  "name": { "type": "string", "maxLength": 100, "description": "Display name; defaults to the username" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "string" },
+                    "username": { "type": "string" },
+                    "name": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "409": { "description": "Username taken", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/v1/auth/login": {
+      "post": {
+        "tags": ["accounts"],
+        "summary": "Start a device session",
+        "description": "Each login is its own device session, at most 20 per account. Tokens expire 30 days after login.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["username", "password", "device_name"],
+                "properties": {
+                  "username": { "type": "string" },
+                  "password": { "type": "string" },
+                  "device_name": { "type": "string", "maxLength": 80 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": { "type": "string" },
+                    "token_type": { "type": "string", "const": "Bearer" },
+                    "expires_at": { "type": "integer", "description": "Unix seconds" },
+                    "device_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "tags": ["accounts"],
+        "summary": "Revoke the current device session",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" }, "401": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/me": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Current profile",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "200": {
+            "description": "Profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "string" },
+                    "username": { "type": "string" },
+                    "name": { "type": "string" },
+                    "avatar_url": { "type": ["string", "null"] },
+                    "avatar_seed": { "type": ["string", "null"] },
+                    "created_at": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "patch": {
+        "tags": ["accounts"],
+        "summary": "Update display name or avatar",
+        "description": "Accepts any subset of `name`, `avatar_url` and `avatar_seed`; at least one is required. `null` clears an avatar field.",
+        "security": [{ "bearer": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string", "maxLength": 100 },
+                  "avatar_url": { "type": ["string", "null"], "description": "HTTPS URL, at most 2048 bytes" },
+                  "avatar_seed": { "type": ["string", "null"], "maxLength": 100 }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Updated profile", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      },
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Delete the account",
+        "security": [{ "bearer": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["password"],
+                "properties": { "password": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "$ref": "#/components/responses/Ok" }, "401": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/me/password": {
+      "patch": {
+        "tags": ["accounts"],
+        "summary": "Change the password",
+        "security": [{ "bearer": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["current_password", "new_password"],
+                "properties": {
+                  "current_password": { "type": "string" },
+                  "new_password": { "type": "string", "description": "12-128 bytes" },
+                  "revoke_other_sessions": { "type": "boolean", "default": true }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "$ref": "#/components/responses/Ok" }, "401": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/me/export": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Export everything the account stores",
+        "description": "One JSON document with profile, playlists (and their tracks in order), history, saved tracks/albums/artists, device sessions and playback state. Password hashes, session token digests and the avatar object key are never included.",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "200": {
+            "description": "Account export",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "exported_at": { "type": "integer", "description": "Unix seconds" },
+                    "profile": { "type": "object" },
+                    "playlists": { "type": "array", "items": { "type": "object" } },
+                    "history": { "type": "array", "items": { "type": "object" } },
+                    "saved": { "type": "array", "items": { "type": "object" } },
+                    "devices": { "type": "array", "items": { "type": "object" } },
+                    "player": { "type": ["object", "null"] }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/me/playlists": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "List playlists",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "Page of playlists", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      },
+      "post": {
+        "tags": ["accounts"],
+        "summary": "Create a playlist",
+        "security": [{ "bearer": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "name": { "type": "string", "maxLength": 500 },
+                  "description": { "type": "string" },
+                  "image": { "type": ["string", "null"], "description": "HTTPS URL" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Created playlist", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/me/playlists/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/PlaylistId" }],
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Playlist with ordered tracks",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "Playlist", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      },
+      "patch": {
+        "tags": ["accounts"],
+        "summary": "Rename or re-describe a playlist",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      },
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Delete a playlist",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/playlists/{id}/tracks": {
+      "parameters": [{ "$ref": "#/components/parameters/PlaylistId" }],
+      "post": {
+        "tags": ["accounts"],
+        "summary": "Append a track",
+        "security": [{ "bearer": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "properties": { "track": { "$ref": "#/components/schemas/Track" } } } } }
+        },
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/playlists/{id}/tracks/{track}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/PlaylistId" },
+        { "name": "track", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Remove a track",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/playlists/{id}/tracks/reorder": {
+      "parameters": [{ "$ref": "#/components/parameters/PlaylistId" }],
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Move a track",
+        "security": [{ "bearer": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["range_start", "insert_before"],
+                "properties": {
+                  "range_start": { "type": "integer", "minimum": 0 },
+                  "insert_before": { "type": "integer", "minimum": 0 }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/tracks": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Saved tracks",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "Page of saved tracks", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      },
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Save a track",
+        "security": [{ "bearer": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "track": { "$ref": "#/components/schemas/Track" } } } } } },
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      },
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Unsave a track",
+        "security": [{ "bearer": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "id": { "type": "string" } } } } } },
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/albums": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Saved albums",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "Page of saved albums", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      },
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Save an album",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      },
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Unsave an album",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/artists": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Saved artists",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "Page of saved artists", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      },
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Save an artist",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      },
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Unsave an artist",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/history": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Play history",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "Page of plays plus `total`", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      },
+      "post": {
+        "tags": ["accounts"],
+        "summary": "Record a play",
+        "security": [{ "bearer": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["event_id", "track", "played_at"],
+                "properties": {
+                  "event_id": { "type": "string", "maxLength": 64 },
+                  "track": { "$ref": "#/components/schemas/Track" },
+                  "played_at": { "type": "integer", "description": "Unix seconds, not in the future" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      },
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Clear play history",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/stats": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Play counts",
+        "security": [{ "bearer": [] }],
+        "responses": {
+          "200": {
+            "description": "Totals plus top tracks and artists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "total_plays": { "type": "integer" },
+                    "top_tracks": { "type": "array", "items": { "type": "object" } },
+                    "top_artists": { "type": "array", "items": { "type": "object" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/me/devices": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Device sessions",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "Sessions for this account", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/me/devices/{id}": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "patch": {
+        "tags": ["accounts"],
+        "summary": "Rename a device session",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      },
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Revoke a device session",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/player": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Playback state",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "State plus revision and server time", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      },
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Publish playback state",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/player/device": {
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Claim playback ownership for this device",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/me/events": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Server-sent events for account changes",
+        "description": "Streams one event per change so other devices can refresh without polling.",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "description": "`text/event-stream`", "content": { "text/event-stream": { "schema": { "type": "string" } } } } }
+      }
+    },
+    "/v1/me/avatar": {
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Upload an avatar to MinIO",
+        "description": "Requires `MINIO_*` configuration. Validation is magic-byte only.",
+        "security": [{ "bearer": [] }],
+        "requestBody": { "required": true, "content": { "image/png": { "schema": { "type": "string", "format": "binary" } } } },
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      },
+      "delete": {
+        "tags": ["accounts"],
+        "summary": "Remove the avatar",
+        "security": [{ "bearer": [] }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/donate": {
+      "get": {
+        "tags": ["donate"],
+        "summary": "Whether QRIS is configured, plus presets",
+        "responses": {
+          "200": {
+            "description": "Donation config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "qris": { "type": "boolean" },
+                    "amounts": { "type": "array", "items": { "type": "integer" } },
+                    "max": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/donate/qris": {
+      "post": {
+        "tags": ["donate"],
+        "summary": "Create a dynamic QRIS bill",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["amount"],
+                "properties": { "amount": { "type": "integer", "minimum": 1, "maximum": 5000000 } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bill, with a unique amount code added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "qris_id": { "type": "string" },
+                    "amount": { "type": "integer" },
+                    "qris_code": { "type": "string" },
+                    "expires_at": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/donate/qris/{id}": {
+      "get": {
+        "tags": ["donate"],
+        "summary": "Poll a bill",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": {
+            "description": "Bill status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "paid": { "type": "boolean" },
+                    "status": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/donate/qris/{id}/cancel": {
+      "post": {
+        "tags": ["donate"],
+        "summary": "Cancel a pending bill and release its amount slot",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "$ref": "#/components/responses/Ok" } }
+      }
+    },
+    "/v1/donate/webhook": {
+      "post": {
+        "tags": ["donate"],
+        "summary": "Gateway callback (`payment.settled`)",
+        "description": "HMAC-SHA256 verified against `QRIS_API_KEY`.",
+        "responses": { "200": { "$ref": "#/components/responses/Ok" }, "401": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/livez": {
+      "get": {
+        "tags": ["ops"],
+        "summary": "Liveness: the process answers HTTP",
+        "description": "Use this for restart policies. It never depends on the upstream, so an outage does not recycle the container.",
+        "responses": { "200": { "description": "Alive" } }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": ["ops"],
+        "summary": "Readiness: same payload as `/healthz`",
+        "description": "`503` until a usable web-player build is discovered.",
+        "responses": {
+          "200": { "description": "Ready", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } } },
+          "503": { "description": "Not ready", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } } }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": ["ops"],
+        "summary": "Health, with the state that explains a `502`",
+        "responses": {
+          "200": { "description": "Warm", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } } },
+          "503": { "description": "No usable build discovered yet", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": { "type": "http", "scheme": "bearer", "description": "Token from `/v1/auth/login`. Never put it in a URL." }
+    },
+    "parameters": {
+      "Id": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Spotify base-62 ID, at most 64 characters",
+        "schema": { "type": "string", "pattern": "^[0-9A-Za-z]{1,64}$" }
+      },
+      "PlaylistId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+    },
+    "responses": {
+      "Ok": {
+        "description": "Success",
+        "content": { "application/json": { "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } } } }
+      },
+      "Error": {
+        "description": "Error",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "RateLimited": {
+        "description": "Too many attempts; retry after `Retry-After` seconds",
+        "headers": { "Retry-After": { "schema": { "type": "integer" } } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": { "error": { "type": "string" } }
+      },
+      "Lyrics": {
+        "type": "object",
+        "properties": {
+          "kind": { "type": "string", "enum": ["plain", "synced", "instrumental"] },
+          "source": { "type": "string", "example": "lrc.red" },
+          "instrumental": { "type": "boolean" },
+          "plain": { "type": ["string", "null"] },
+          "synced": { "type": ["string", "null"], "description": "LRC document with timestamps" }
+        }
+      },
+      "Track": {
+        "type": "object",
+        "required": ["id", "name", "artists"],
+        "properties": {
+          "id": { "type": "string", "description": "22-character Spotify ID, or 11-character YouTube ID" },
+          "source": { "type": "string", "enum": ["spotify", "youtube"], "default": "spotify" },
+          "name": { "type": "string", "maxLength": 500 },
+          "artists": { "type": "array", "minItems": 1, "maxItems": 30, "items": { "type": "string" } },
+          "album": { "type": ["string", "null"] },
+          "image": { "type": ["string", "null"], "description": "HTTPS URL" },
+          "duration_ms": { "type": ["integer", "null"] }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "warm": { "type": "boolean" },
+          "uptime_secs": { "type": "integer" },
+          "hashes": { "type": "integer" },
+          "token_valid": { "type": "boolean" },
+          "token_expires_in_ms": { "type": ["integer", "null"] },
+          "cache_entries": { "type": "integer" },
+          "cache_bytes": { "type": "integer" },
+          "cache_hits": { "type": "integer" },
+          "cache_misses": { "type": "integer" }
+        }
+      }
+    }
+  }
+}

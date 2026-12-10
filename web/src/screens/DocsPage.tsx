@@ -410,9 +410,30 @@ export default function DocsPage() {
           Curated genre page with playlists, new releases, and subcategories.
         </Endpoint>
 
+        <Endpoint path="/v1/track/{id}/lyrics">
+          Lyrics resolved server-side (lrc.red by ISRC, then LRCLIB) and cached
+          for 6 hours: <code>{"{ isrc, lyrics }"}</code>, where{" "}
+          <code>lyrics.kind</code> is <code>plain</code>, <code>synced</code> or{" "}
+          <code>instrumental</code>. A miss is <code>lyrics: null</code>, never an
+          error.
+        </Endpoint>
+
+        <Endpoint path="/v1/me/export">
+          The whole account as one JSON document — profile, playlists with ordered
+          tracks, history, saved items, device sessions and playback state.
+          Password hashes, token digests and the avatar object key are excluded.
+        </Endpoint>
+
         <Endpoint path="/healthz">
-          Uptime probe plus cache and session stats. Returns <code>503</code>{" "}
-          while the server is still starting.
+          Readiness probe plus cache and session stats. Returns <code>503</code>{" "}
+          while the server is still starting. <code>/livez</code> answers{" "}
+          <code>200</code> as soon as the process is up, which is what a restart
+          policy should watch.
+        </Endpoint>
+
+        <Endpoint path="/openapi.json">
+          OpenAPI 3.1 description of every endpoint, for client generators,
+          Postman and Insomnia. Public, no key needed.
         </Endpoint>
       </Section>
 

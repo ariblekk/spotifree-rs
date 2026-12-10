@@ -91,6 +91,7 @@ all-in-one image and the Astro dev proxy both need.
 | `GET /v1/search/suggest?q=<term>` | search suggestion chips JSON |
 | `GET /v1/track/{id}` | pathfinder `trackUnion` JSON |
 | `GET /v1/track/{id}/credits` | contributors and sources JSON |
+| `GET /v1/track/{id}/lyrics` | `{ isrc, lyrics }` — `kind` (`plain`/`synced`/`instrumental`), `plain` and/or `synced` LRC; `null` on a miss |
 | `GET /v1/track/{id}/recommendations` | recommended tracks JSON |
 | `GET /v1/album/{id}` | pathfinder `albumUnion` JSON (full track list) |
 | `GET /v1/artist/{id}` | pathfinder `artistUnion` JSON (profile + discography) |
@@ -100,12 +101,15 @@ all-in-one image and the Astro dev proxy both need.
 | `GET /v1/genre/{id}` | curated genre page with sections (`playlists`, `releases`, subgenres) |
 | `GET /v1/charts/{id\|global}?top=<daily\|alltime>` | 50 ranked rows + `trending` / `popular_albums` / `popular_artists` |
 | `/v1/auth/*`, `/v1/me*` | Local account, playlist, favorite track/artist, saved album, history and playback-state storage; [API contract](docs/accounts.md), no Spotify token needed |
+| `GET /v1/me/export` | the whole account as one JSON document (profile, playlists, history, saved items, devices, playback), secrets excluded |
 | `GET /v1/donate` | `{ qris, amounts, max }` — whether QRIS is configured, plus presets |
 | `POST /v1/donate/qris` `{"amount":25000}` | dynamic QRIS bill: `qris_id`, final `amount` including unique code, `qris_code`, `expires_at` |
 | `GET /v1/donate/qris/{id}` | `{ paid, status }` for polling a bill |
 | `POST /v1/donate/qris/{id}/cancel` | cancel a pending bill and release its unique amount slot |
 | `POST /v1/donate/webhook` | gateway callback (`payment.settled`), HMAC-SHA256 verified |
-| `GET /healthz` | `warm`, `hashes`, `token_valid`, `uptime_secs`, `cache_bytes`, cache counters; `503` until warm |
+| `GET /healthz`, `/readyz` | `warm`, `hashes`, `token_valid`, `uptime_secs`, `cache_bytes`, cache counters; `503` until warm |
+| `GET /livez` | `200` whenever the process answers; use it for restart policies |
+| `GET /openapi.json` | OpenAPI 3.1 description of every endpoint |
 | `GET /`, `/docs`, `/charts`, `/donate`, `/detail?...` | SPA pages |
 
 `type` accepts `track,artist,album,playlist` and filters sections server-side.
@@ -143,7 +147,7 @@ no-referrer` and a restrictive CSP; upstream error bodies are never returned.
 ## Performance
 
 - In-process TTL cache (search 30s, track 2m, album/artist/playlist 5m, charts
-  15m, lyrics 30m); concurrent misses for the same key share one upstream call.
+  15m, lyrics 6h); concurrent misses for the same key share one upstream call.
 - Collections are paged server-side (albums to the end, playlists up to 1000), so
   a large album is not cut off.
 - Build discovered at startup and refreshed every 30 min; responses
@@ -160,7 +164,7 @@ The origin sends cacheable headers; tell Cloudflare to cache API paths
 | --- | --- | --- | --- |
 | Static assets | `starts_with(http.request.uri.path, "/assets/")` | Eligible | Respect origin (1 year) |
 | Public API | `starts_with(http.request.uri.path, "/v1/")` | Eligible | Respect origin (30s–30m) |
-| Health | `http.request.uri.path eq "/healthz"` | Bypass | — |
+| Health | `http.request.uri.path in {"/healthz" "/readyz" "/livez"}` | Bypass | — |
 | SPA shell | `http.request.uri.path in {"/" "/detail" "/docs" "/donate"}` | Bypass | — |
 
 API answers are public catalogue data keyed by full URL, so a shared cache never

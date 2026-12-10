@@ -131,6 +131,7 @@ via `PATCH /v1/me`), or deleting the account removes the previous MinIO object.
 | GET | `/v1/me/history` | Entries (`event_id`, `track`, `played_at`, newest first) plus O(1) `total` count |
 | POST | `/v1/me/history` | `{ "event_id": "unique-play-event", "track": <metadata>, "played_at": <Unix seconds> }` |
 | DELETE | `/v1/me/history` | Clear caller's history |
+| GET | `/v1/me/export` | Whole account as one JSON document: `exported_at`, `profile`, `playlists` (with ordered `tracks`), `history`, `saved`, `devices`, `player`. Password hash, session token digests and the MinIO object key are never included |
 | GET | `/v1/me/devices` | Session devices: `id`, `name`, `last_seen`, `online` |
 | GET | `/v1/me/player` | `{ device_id, revision, state, updated_at, server_time }` |
 | PUT | `/v1/me/player` | `{ "revision": <last revision>, "state": <state> }` |

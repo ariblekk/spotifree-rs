@@ -140,6 +140,34 @@ fn collections_stats_order_and_devices_are_private() {
     let reordered = call(&mut db, "GET", &path, token, json!({})).unwrap();
     assert_eq!(reordered["items"][2]["track"]["id"], "dQw4w9WgXcQ");
     assert_eq!(reordered["description"], "Custom");
+    let exported = call(&mut db, "GET", "/v1/me/export", token, json!({})).unwrap();
+    assert_eq!(exported["profile"]["username"], "alice");
+    assert_eq!(
+        exported["playlists"][0]["tracks"].as_array().unwrap().len(),
+        3
+    );
+    let kinds: Vec<&str> = exported["saved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"track") && kinds.contains(&"album"),
+        "{kinds:?}"
+    );
+    assert_eq!(exported["devices"].as_array().unwrap().len(), 1);
+    assert!(exported["exported_at"].as_i64().unwrap() > 0);
+    let text = exported.to_string();
+    assert!(!text.contains("password"));
+    assert!(!text.contains("token"));
+    assert!(!text.contains("avatar_key"));
+    assert!(
+        call(&mut db, "GET", "/v1/me/export", other, json!({})).unwrap()["playlists"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         call(
             &mut db,

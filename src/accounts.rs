@@ -200,6 +200,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(store: Arc<Store>) -> Router<S> 
         .route("/v1/me/albums", get(handle).put(handle).delete(handle))
         .route("/v1/me/artists", get(handle).put(handle).delete(handle))
         .route("/v1/me/stats", get(handle))
+        .route("/v1/me/export", get(handle))
         .route("/v1/me/playlists/{id}/tracks/reorder", put(handle))
         .route(
             "/v1/me/devices/{id}",
@@ -238,6 +239,7 @@ pub fn known_path(path: &str) -> bool {
             | "/v1/me/albums"
             | "/v1/me/artists"
             | "/v1/me/stats"
+            | "/v1/me/export"
             | "/v1/me/events"
             | "/v1/me/player/commands"
     ) {
@@ -466,6 +468,42 @@ fn profile(db: &Connection, user: &str) -> ApiResult {
     )?)
 }
 
+/// Everything the account stores, minus secrets. One JSON document built by
+/// SQLite: the password hash and session token digests never leave the table,
+/// and the MinIO object key (`avatar_key`) stays server-side.
+fn export(db: &Connection, user: &str) -> ApiResult {
+    let raw: String = db.query_row(
+        "SELECT json_object(
+            'profile', json((SELECT json_object('id',id,'username',username,'name',name,
+                'avatar_url',avatar_url,'avatar_seed',avatar_seed,'created_at',created_at)
+                FROM users WHERE id=?1)),
+            'playlists', json((SELECT coalesce(json_group_array(json_object(
+                'id',p.id,'name',p.name,'description',p.description,'image',p.image,
+                'created_at',p.created_at,
+                'tracks',json((SELECT coalesce(json_group_array(json_object(
+                    'track',json(t.metadata),'added_at',t.added_at,'position',t.position)),
+                    json('[]')) FROM playlist_tracks t WHERE t.playlist_id=p.id)))),
+                json('[]')) FROM playlists p WHERE p.user_id=?1)),
+            'history', json((SELECT coalesce(json_group_array(json_object(
+                'event_id',h.event_id,'track',json(h.metadata),'played_at',h.played_at)),
+                json('[]')) FROM history h WHERE h.user_id=?1)),
+            'saved', json((SELECT coalesce(json_group_array(json_object(
+                'kind',s.kind,'id',s.item_id,'item',json(s.metadata),'added_at',s.added_at)),
+                json('[]')) FROM saved_items s WHERE s.user_id=?1)),
+            'devices', json((SELECT coalesce(json_group_array(json_object(
+                'id',d.id,'device_name',d.device_name,'expires_at',d.expires_at,
+                'last_seen',d.last_seen)), json('[]')) FROM sessions d WHERE d.user_id=?1)),
+            'player', json((SELECT json_object('revision',revision,'state',json(state),
+                'updated_at',updated_at) FROM playback WHERE user_id=?1)))",
+        [user],
+        |row| row.get(0),
+    )?;
+    let mut document: Value = serde_json::from_str(&raw)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "stored data invalid"))?;
+    document["exported_at"] = json!(now());
+    Ok(document)
+}
+
 fn verify_user_password(db: &Connection, user: &str, password: &str) -> Result<(), ApiError> {
     let hash: String = db.query_row("SELECT password FROM users WHERE id=?", [user], |r| {
         r.get(0)
@@ -624,6 +662,7 @@ fn dispatch_with_cleanup(
             Ok(json!({"ok":true}))
         }
         ("GET", "/v1/me") => profile(db, &user),
+        ("GET", "/v1/me/export") => export(db, &user),
         ("PATCH", "/v1/me") => {
             let has_name = input.get("name").is_some();
             let has_avatar_url = input.get("avatar_url").is_some();
