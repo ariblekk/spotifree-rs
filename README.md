@@ -60,12 +60,12 @@ cargo run -- serve                    # http://localhost:8080
 curl "http://localhost:8080/v1/search?q=lofi&limit=5"
 ```
 
-For UI work, run the Rust server and Vite side by side (Vite proxies to
+For UI work, run the Rust server and Astro side by side (Astro proxies to
 `BACKEND_ORIGIN`, default `http://127.0.0.1:8080`):
 
 ```bash
 cargo run -- serve        # terminal 1
-cd web && npm run dev        # terminal 2 -> http://localhost:5173
+cd web && npm run dev        # terminal 2 -> http://localhost:4321
 ```
 
 With Docker: `docker compose up -d --build` (http://localhost:8080).
@@ -77,13 +77,13 @@ the UI elsewhere (Vercel, Cloudflare Pages):
 
 ```bash
 cd web
-VITE_API_BASE=https://api.example.com npm run build   # -> web/dist
+PUBLIC_API_BASE=https://api.example.com npm run build   # -> web/dist
 ```
 
 Then set `ALLOWED_ORIGIN=https://ui.example.com` on the container. Listed origins
 get CORS headers (with `Vary: Origin`) and `OPTIONS` preflights are answered.
-With `VITE_API_BASE` unset the UI calls relative URLs, which is what the
-all-in-one image and the Vite dev proxy both need.
+With `PUBLIC_API_BASE` unset the UI calls relative URLs, which is what the
+all-in-one image and the Astro dev proxy both need.
 
 | Endpoint | Returns |
 | --- | --- |

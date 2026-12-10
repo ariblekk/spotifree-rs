@@ -107,9 +107,9 @@ export type DetailType = "album" | "artist" | "track" | "playlist";
 export type DetailPayload = Record<string, unknown>;
 
 /// Where the Rust API lives. Empty (the default) keeps requests relative, so a
-/// build served by the Rust binary stays same-origin. Set `VITE_API_BASE` when
+/// build served by the Rust binary stays same-origin. Set `PUBLIC_API_BASE` when
 /// the UI is hosted on its own (Vercel, Cloudflare Pages, a `file://` copy).
-export const API_BASE = (import.meta.env.VITE_API_BASE ?? "")
+export const API_BASE = (import.meta.env.PUBLIC_API_BASE ?? "")
   .trim()
   .replace(/\/+$/, "");
 

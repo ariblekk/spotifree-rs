@@ -1,0 +1,11 @@
+---
+import Base from "@/layouts/Base.astro";
+import SearchPage from "@/screens/SearchPage";
+---
+
+<Base
+  title="spotifree-rs"
+  description="Unofficial Spotify web-player client. No API key, no premium account."
+>
+  <SearchPage client:only="react" />
+</Base>

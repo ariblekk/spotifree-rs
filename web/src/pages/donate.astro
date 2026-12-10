@@ -1,0 +1,11 @@
+---
+import Base from "@/layouts/Base.astro";
+import DonatePage from "@/screens/DonatePage";
+---
+
+<Base
+  title="Donate — spotifree-rs"
+  description="Support spotifree-rs with a QRIS transfer."
+>
+  <DonatePage client:only="react" />
+</Base>

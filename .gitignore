@@ -18,6 +18,7 @@ data/
 # Frontend (Vite) build artifacts
 web/node_modules/
 web/dist/
+web/.astro/
 
 # Local Vite env (`.env.example` is the committed template)
 web/.env

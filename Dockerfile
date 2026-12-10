@@ -5,7 +5,7 @@
 # the Rust layer cache stable when only frontend files change).
 #
 # Pair it with a UI built from `web/` using:
-#     VITE_API_BASE=https://api.example.com npm run build
+#     PUBLIC_API_BASE=https://api.example.com npm run build
 # and serve that `dist/` from Vercel, Cloudflare Pages, or any static host. Set
 # ALLOWED_ORIGIN on this container to the UI's origin so the browser is allowed
 # to call it.

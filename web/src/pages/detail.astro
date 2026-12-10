@@ -1,0 +1,11 @@
+---
+import Base from "@/layouts/Base.astro";
+import DetailPage from "@/screens/DetailPage";
+---
+
+<Base
+  title="Detail — spotifree-rs"
+  description="Track, album, artist and playlist details with lyrics and credits."
+>
+  <DetailPage client:only="react" />
+</Base>

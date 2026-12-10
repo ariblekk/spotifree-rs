@@ -1,0 +1,11 @@
+---
+import Base from "@/layouts/Base.astro";
+import ChartsPage from "@/screens/ChartsPage";
+---
+
+<Base
+  title="Charts — spotifree-rs"
+  description="Spotify country charts, trending tracks and popular albums and artists."
+>
+  <ChartsPage client:only="react" />
+</Base>

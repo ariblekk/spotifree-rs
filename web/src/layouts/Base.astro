@@ -1,0 +1,68 @@
+---
+import "@/style.css";
+
+interface Props {
+  title: string;
+  description: string;
+}
+
+const { title, description } = Astro.props;
+
+const NAV = [
+  { href: "/", label: "Search" },
+  { href: "/charts", label: "Charts" },
+  { href: "/docs", label: "Docs" },
+  { href: "/donate", label: "Donate" },
+];
+
+const path = Astro.url.pathname;
+const isActive = (href: string) =>
+  href === "/" ? path === "/" : path.startsWith(href);
+
+const navLink = (href: string) =>
+  `text-primary-foreground no-underline transition-opacity hover:no-underline ${
+    isActive(href) ? "font-bold opacity-100" : "opacity-85 hover:opacity-100"
+  }`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0d0d0d" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+  </head>
+  <body>
+    <div class="flex min-h-svh flex-col">
+      <header class="sticky top-0 z-40 bg-primary text-primary-foreground">
+        <div
+          class="mx-auto flex min-h-13 max-w-[1400px] flex-wrap items-center justify-between gap-3 px-6 py-3 max-sm:px-4 max-[400px]:gap-2"
+        >
+          <a
+            href="/"
+            class="text-[17px] font-bold tracking-[-0.01em] text-primary-foreground no-underline hover:no-underline"
+          >
+            spotifree<span class="font-normal opacity-85">-rs</span>
+          </a>
+
+          <nav
+            class="flex items-center gap-[26px] text-[15px] max-sm:gap-4 max-sm:text-sm max-[400px]:gap-[11px] max-[400px]:text-[13px]"
+          >
+            {
+              NAV.map((item) => (
+                <a href={item.href} class={navLink(item.href)}>
+                  {item.label}
+                </a>
+              ))
+            }
+          </nav>
+        </div>
+      </header>
+      <div class="flex-1"><slot /></div>
+    </div>
+  </body>
+</html>

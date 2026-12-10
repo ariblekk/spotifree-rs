@@ -5,6 +5,12 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- UI build moved from Vite to Astro (static output). Routes are file-based under
+  `web/src/pages/`, each page mounts its React screen as an island, and the
+  build-time API variable is now `PUBLIC_API_BASE` instead of `VITE_API_BASE`.
+
 ### Security
 
 - Exclude environment files, private-key containers, and local `.bak` files from

@@ -1,0 +1,11 @@
+---
+import Base from "@/layouts/Base.astro";
+import DocsPage from "@/screens/DocsPage";
+---
+
+<Base
+  title="API docs — spotifree-rs"
+  description="Every public endpoint of the spotifree-rs API, with examples."
+>
+  <DocsPage client:only="react" />
+</Base>
