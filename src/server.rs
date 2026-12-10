@@ -435,6 +435,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let dist = frontend_dir();
+    let hashes = match std::fs::read(std::path::Path::new(&dist).join("csp-hashes.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CspHashes::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let csp = hashes.policy()?;
     // Middleware only needs the origin list, not the whole app state.
     let cors = Cors::from(&state.config);
     let app = Router::new()
@@ -459,6 +465,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/donate/qris/{id}", get(donate_status))
         .route("/v1/donate/qris/{id}/cancel", post(donate_cancel))
         .route("/v1/donate/webhook", post(donate_webhook))
+        .route(
+            "/openapi.json",
+            get(|| async {
+                json_body(Bytes::from_static(include_bytes!(
+                    "../web/public/openapi.json"
+                )))
+            }),
+        )
         .route("/healthz", get(health))
         // Liveness for restart policies; readiness (dependency state) is
         // `/healthz` above, which `/readyz` also answers.
@@ -484,7 +498,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Outermost of the guards: a 403 still has to carry CORS headers,
         // otherwise the browser reports a network error instead of the reason.
         .layer(middleware::from_fn_with_state(cors, cors_preflight))
-        .layer(middleware::from_fn(add_security_headers))
+        .layer(middleware::from_fn_with_state(csp, add_security_headers))
         // Outermost: compresses JSON and static assets when the client asks.
         .layer(CompressionLayer::new())
         .with_state(state.clone());
@@ -1630,8 +1644,37 @@ fn cache_control(path: &str) -> &'static str {
     }
 }
 
+#[derive(Default, Deserialize)]
+struct CspHashes {
+    script: Vec<String>,
+    style: Vec<String>,
+}
+
+impl CspHashes {
+    fn policy(&self) -> Result<HeaderValue, Box<dyn std::error::Error>> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut policy = String::from(
+            "default-src 'self'; img-src 'self' https: data:; font-src 'self'; frame-src https://www.youtube-nocookie.com; connect-src 'self'; base-uri 'none'; form-action 'self'",
+        );
+        for (name, hashes) in [("script", &self.script), ("style", &self.style)] {
+            policy.push_str(&format!("; {name}-src 'self'"));
+            for hash in hashes {
+                if STANDARD.decode(hash)?.len() != 32 {
+                    return Err("invalid SHA-256 digest in csp-hashes.json".into());
+                }
+                policy.push_str(&format!(" 'sha256-{hash}'"));
+            }
+        }
+        Ok(HeaderValue::from_str(&policy)?)
+    }
+}
+
 /// Stamps hardening headers onto every response, plus the cache policy above.
-async fn add_security_headers(request: Request, next: Next) -> Response {
+async fn add_security_headers(
+    State(csp): State<HeaderValue>,
+    request: Request,
+    next: Next,
+) -> Response {
     let path = request.uri().path().to_string();
     let mut response = next.run(request).await;
 
@@ -1651,16 +1694,7 @@ async fn add_security_headers(request: Request, next: Next) -> Response {
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' https: data:; \
-             style-src 'self'; font-src 'self'; \
-             script-src 'self'; \
-             frame-src https://www.youtube-nocookie.com; \
-             connect-src 'self'; base-uri 'none'; form-action 'self'",
-        ),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     response
 }
 
@@ -1722,6 +1756,7 @@ async fn reject_missing_files(request: Request, next: Next) -> Response {
 
     if path.starts_with("/v1/")
         || path.starts_with("/api/")
+        || path == "/openapi.json"
         || legacy.contains(&path.as_str())
         || !last.contains('.')
     {
@@ -1777,6 +1812,30 @@ mod tests {
             assert_eq!(kept.tracks.len(), 1, "type={raw:?}");
             assert_eq!(kept.playlists.len(), 1, "type={raw:?}");
         }
+    }
+
+    #[test]
+    fn csp_only_allows_build_hashes() {
+        let digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let mut hashes = CspHashes::default();
+        assert!(
+            hashes
+                .policy()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("script-src 'self';")
+        );
+        hashes.script.push(digest.into());
+        let policy = hashes.policy().unwrap();
+        assert!(
+            policy
+                .to_str()
+                .unwrap()
+                .contains(&format!("script-src 'self' 'sha256-{digest}';"))
+        );
+        hashes.script.push("'unsafe-inline'".into());
+        assert!(hashes.policy().is_err());
     }
 
     #[test]

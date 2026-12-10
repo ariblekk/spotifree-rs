@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # Backend image: the Rust API only. The UI is built and hosted separately, so
-# nothing under `web/` is copied in (that also keeps the build context small and
-# the Rust layer cache stable when only frontend files change).
+# only its shared OpenAPI document is needed when compiling the API.
 #
 # Pair it with a UI built from `web/` using:
 #     PUBLIC_API_BASE=https://api.example.com npm run build
@@ -22,6 +21,7 @@ RUN mkdir -p src/bin && \
     echo 'fn main() {}' > src/bin/serve.rs && \
     cargo build --release --bin serve
 
+COPY web/public/openapi.json ./web/public/openapi.json
 COPY src ./src
 RUN touch src/lib.rs src/bin/serve.rs && cargo build --release --bin serve
 

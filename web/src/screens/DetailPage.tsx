@@ -123,7 +123,7 @@ export default function DetailPage() {
         const track = normalizeTrack(body.trackUnion);
         document.title = `${track.name} — spotifree-rs`;
         const [extras, credits] = await Promise.all([
-          fetchLyrics(id, controller.signal),
+          fetchLyrics(id, controller.signal).catch(() => null),
           fetchCredits(id, controller.signal),
         ]);
         if (controller.signal.aborted) return;

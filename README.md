@@ -68,6 +68,10 @@ cargo run -- serve        # terminal 1
 cd web && npm run dev        # terminal 2 -> http://localhost:4321
 ```
 
+When serving the UI from Rust, deploy the whole `web/dist` (including the generated
+`csp-hashes.json`) and restart the server after each UI build so its CSP matches the new assets.
+`/openapi.json` is embedded in the API binary and does not require a UI build.
+
 With Docker: `docker compose up -d --build` (http://localhost:8080).
 
 ### Hosting the UI separately

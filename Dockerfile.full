@@ -27,6 +27,7 @@ RUN mkdir -p src/bin && \
     echo 'fn main() {}' > src/bin/serve.rs && \
     cargo build --release --bin serve
 
+COPY web/public/openapi.json ./web/public/openapi.json
 COPY src ./src
 RUN touch src/lib.rs src/bin/serve.rs && cargo build --release --bin serve
 

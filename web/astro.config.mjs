@@ -1,6 +1,7 @@
 // @ts-check
 import { defineConfig } from "astro/config";
 import react from "@astrojs/react";
+import { writeCspHashes } from "./scripts/csp.mjs";
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath } from "node:url";
 
@@ -13,7 +14,7 @@ const backend = process.env.BACKEND_ORIGIN ?? "http://127.0.0.1:8080";
 const rest = ["/v1", "/healthz"];
 
 export default defineConfig({
-  integrations: [react()],
+  integrations: [react(), { name: "rust-csp", hooks: { "astro:build:done": writeCspHashes } }],
   vite: {
     plugins: [tailwindcss()],
     resolve: {
