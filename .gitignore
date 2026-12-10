@@ -15,12 +15,12 @@ data/
 # MSVC Windows builds of rustc generate these, which store debugging information
 *.pdb
 
-# Frontend (Vite) build artifacts
+# Frontend (Astro) build artifacts
 web/node_modules/
 web/dist/
 web/.astro/
 
-# Local Vite env (`.env.example` is the committed template)
+# Local Astro env (`.env.example` is the committed template)
 web/.env
 web/.env.local
 

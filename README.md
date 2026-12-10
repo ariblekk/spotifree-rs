@@ -51,8 +51,8 @@ its raw `data`, so unmodelled operations are still reachable.
 
 ## Web UI and API
 
-The frontend is a Vite + React SPA in `web/`, served by `src/bin/serve.rs` from
-`web/dist`.
+The frontend is an Astro app in `web/` (React islands under `src/screens`),
+served by `src/bin/serve.rs` from `web/dist`.
 
 ```bash
 cd web && npm install && npm run build   # -> web/dist

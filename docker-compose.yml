@@ -20,7 +20,7 @@ services:
       MINIO_REGION: ${MINIO_REGION:-us-east-1}
       # Empty = any origin (check bypassed). Put a comma-separated list in a
       # `.env` file next to this one to restrict cross-site callers, e.g.
-      #   ALLOWED_ORIGIN=http://localhost:5173,http://192.168.1.20:5173
+      #   ALLOWED_ORIGIN=http://localhost:4321,http://192.168.1.20:4321
       ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-}
     volumes:
       - spotifree-data:/data

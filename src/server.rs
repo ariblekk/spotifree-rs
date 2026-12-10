@@ -39,7 +39,7 @@ use spotifree_rs::{SearchResults, Session};
 use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
-/// Built frontend (Vite output). Override with `FRONTEND_DIR` when the assets
+/// Built frontend (Astro output). Override with `FRONTEND_DIR` when the assets
 /// live outside the working directory, as in the container image.
 fn frontend_dir() -> String {
     std::env::var("FRONTEND_DIR").unwrap_or_else(|_| "web/dist".to_string())
@@ -454,7 +454,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/donate/qris/{id}/cancel", post(donate_cancel))
         .route("/v1/donate/webhook", post(donate_webhook))
         .route("/healthz", get(health))
-        // Pre-Vite URLs, still linked from bookmarks and notes.
+        // Pre-SPA URLs, still linked from bookmarks and notes.
         .route("/index.html", get(legacy_page))
         .route("/detail.html", get(legacy_page))
         .route("/api.html", get(legacy_page))
@@ -1365,7 +1365,7 @@ impl From<&Config> for Cors {
     }
 }
 
-/// Headers that let a separately hosted UI (`VITE_API_BASE` pointing here) call
+/// Headers that let a separately hosted UI (`PUBLIC_API_BASE` pointing here) call
 /// the API. Only origins listed in `ALLOWED_ORIGIN` are echoed back; a wildcard
 /// would let any page on the internet read the API through a visitor's browser.
 fn add_cors(cors: &Cors, request: &Request, mut response: Response) -> Response {

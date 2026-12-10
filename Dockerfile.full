@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Full image: Rust API + the Vite UI served by the same binary (same origin, no
+# Full image: Rust API + the Astro UI served by the same binary (same origin, no
 # CORS). Use this when you want one container behind one hostname.
 #
 # Building the API alone? Use `Dockerfile` instead.
