@@ -196,6 +196,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(store: Arc<Store>) -> Router<S> 
         .route("/v1/me/devices", get(handle))
         .route("/v1/me/player", get(handle).put(handle))
         .route("/v1/me/player/device", put(handle))
+        .route("/v1/me/player/selection", put(handle))
         .route("/v1/me/tracks", get(handle).put(handle).delete(handle))
         .route("/v1/me/albums", get(handle).put(handle).delete(handle))
         .route("/v1/me/artists", get(handle).put(handle).delete(handle))
@@ -235,6 +236,7 @@ pub fn known_path(path: &str) -> bool {
             | "/v1/me/devices"
             | "/v1/me/player"
             | "/v1/me/player/device"
+            | "/v1/me/player/selection"
             | "/v1/me/tracks"
             | "/v1/me/albums"
             | "/v1/me/artists"
@@ -821,6 +823,28 @@ fn dispatch_with_cleanup(
             offset,
         ),
         ("GET", "/v1/me/player") => player(db, &user),
+        ("PUT", "/v1/me/player/selection") => {
+            let target = text(&input, "device_id", 64)?;
+            let song = track(&input["track"])?;
+            let queue = input["queue"].as_array().filter(|q| q.len() <= 100)
+                .ok_or_else(|| bad("invalid queue"))?.iter().map(track).collect::<Result<Vec<_>, _>>()?;
+            let tx = db.transaction()?;
+            let current = player(&tx, &user)?;
+            if current["device_id"].as_str() != Some(target) || current["revision"] != input["revision"] { return Err(conflict()); }
+            let online: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires_at>? AND last_seen>=?)", params![target,user,now(),now()-60], |r| r.get(0))?;
+            if !online { return Err(bad("target device is offline")); }
+            let mut state = current["state"].clone();
+            state["selection"] = json!(true);
+            state["track"] = song;
+            state["queue"] = json!(queue);
+            state["youtube_id"] = Value::Null;
+            state["position_ms"] = json!(0);
+            state["playing"] = json!(true);
+            tx.execute("UPDATE playback SET state=?, revision=revision+1, updated_at=? WHERE user_id=?", params![state.to_string(), now(), user])?;
+            let result = player(&tx, &user)?;
+            tx.commit()?;
+            Ok(result)
+        },
         ("PUT", "/v1/me/player") | ("PUT", "/v1/me/player/device") => {
             let revision = input["revision"]
                 .as_i64()
@@ -1018,6 +1042,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(moved["state"]["position_ms"], 12000);
+        // Selection from another session changes the song, never the output device.
+        let request = json!({"revision":2,"device_id":pc["device_id"],"track":song(),"queue":[]});
+        let selected = call(&mut db, "PUT", "/v1/me/player/selection", Some(a), request.clone()).unwrap();
+        assert_eq!(selected["device_id"], pc["device_id"]);
+        assert_eq!(selected["state"]["selection"], true);
+        assert!(call(&mut db, "PUT", "/v1/me/player/selection", Some(a), request).is_err());
         assert!(
             call(
                 &mut db,
@@ -1033,7 +1063,7 @@ mod tests {
             "PUT",
             "/v1/me/player",
             Some(b),
-            json!({"revision":2,"state":state}),
+            json!({"revision":3,"state":state}),
         )
         .unwrap();
         call(&mut db, "POST", "/v1/auth/logout", Some(b), json!({})).unwrap();

@@ -189,8 +189,9 @@ unowned playback using `PUT /v1/me/player`. Example body:
 ```
 
 Queue is at most 100 track metadata snapshots; the client resolves each track's
-YouTube ID when needed. Only the active device may update state. Each successful
-write/transfer increments `revision`; stale revisions or non-owner state writes
+YouTube ID when needed. Only the active device may write full state via
+`PUT /v1/me/player`. Each successful write, selection, or transfer increments
+`revision`; stale revisions or non-owner full-state writes
 receive `409`. On conflict, fetch fresh state; do not blindly retry an old write.
 
 Clients subscribe to `GET /v1/me/events` (SSE, described below), or fall back to
@@ -214,6 +215,32 @@ Transfers preserve the saved state/position; the target must be an online sessio
 of the same account. A client may select itself to take over a stale device.
 Polling has a handoff delay; this is not sample-accurate or guaranteed gapless
 playback. UI/player polling and YouTube integration still need implementing in clients.
+
+### Select a song without switching devices
+
+Use `PUT /v1/me/player/selection` when a phone selects a song for the active PC,
+ or vice versa. Authenticate with the selecting device's bearer token. Send the
+current `revision` and `device_id` from `GET /v1/me/player`:
+
+```json
+{
+  "revision": 12,
+  "device_id": "active-device-id",
+  "track": { "id": "4uLU6hMCjMI75M1A2tKUQC", "name": "Example", "artists": ["Artist"] },
+  "queue": []
+}
+```
+
+`track` uses the same metadata format as a player write; `queue` is required
+and accepts up to 100 upcoming tracks. Success returns the updated snapshot:
+`device_id` stays unchanged, `revision` increments, and `state` has
+`selection: true`, `playing: true`, `position_ms: 0`, and `youtube_id: null`.
+The active client handles each new selection revision once, resolves the track,
+and plays it. The selecting client does not start local audio.
+
+A stale revision or changed active device returns `409`; an offline target is
+rejected. Refresh the snapshot instead of taking over automatically. Use
+`PUT /v1/me/player/device` only when the user explicitly switches output.
 
 ## Favorites, saved albums, favorite artists, statistics
 
