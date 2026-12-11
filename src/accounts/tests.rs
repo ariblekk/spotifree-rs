@@ -311,6 +311,18 @@ fn retired_commands_do_not_affect_device_handoff() {
     assert_eq!(transferred["device_id"], phone["device_id"]);
     let mut expected_state = state.clone();
     expected_state["track"] = track(&expected_state["track"]).unwrap();
+    for (key, value) in [
+        ("radio_enabled", json!(false)),
+        ("radio_seed", Value::Null),
+        ("remote_seek", json!(false)),
+        ("remote_volume", json!(false)),
+        ("remote_queue", json!(false)),
+        ("remote_radio", json!(false)),
+        ("transport", json!(false)),
+        ("selection", json!(false)),
+    ] {
+        expected_state[key] = value;
+    }
     assert_eq!(transferred["state"], expected_state);
     assert_eq!(transferred["revision"], 2);
     assert_eq!(

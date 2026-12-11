@@ -190,9 +190,9 @@ unowned playback using `PUT /v1/me/player`. Example body:
 
 Queue is at most 100 track metadata snapshots; the client resolves each track's
 YouTube ID when needed. Only the active device may write full state via
-`PUT /v1/me/player`. Each successful write, selection, or transfer increments
-`revision`; stale revisions or non-owner full-state writes
-receive `409`. On conflict, fetch fresh state; do not blindly retry an old write.
+`PUT /v1/me/player`. Each successful write, selection, play/pause, remote edit,
+or transfer increments `revision`; stale revisions or non-owner full-state
+writes receive `409`. On conflict, fetch fresh state; do not blindly retry an old write.
 
 Clients subscribe to `GET /v1/me/events` (SSE, described below), or fall back to
 polling `GET /v1/me/player` every ~3–5 seconds while the player is open
@@ -241,6 +241,34 @@ and plays it. The selecting client does not start local audio.
 A stale revision or changed active device returns `409`; an offline target is
 rejected. Refresh the snapshot instead of taking over automatically. Use
 `PUT /v1/me/player/device` only when the user explicitly switches output.
+
+### Remote queue, seek, volume, and radio
+
+`PUT /v1/me/player/remote` changes the active device's playback without moving
+ownership. Send the current `revision` and `device_id` plus any of:
+
+```json
+{
+  "revision": 12,
+  "device_id": "active-device-id",
+  "position_ms": 90000,
+  "volume": 0.4,
+  "queue": [ { "id": "next-track-id", "name": "Next", "artists": ["Artist"] } ],
+  "radio_seed": { "id": "seed-track-id", "name": "Seed", "artists": ["Artist"] }
+}
+```
+
+- `position_ms` seeks the active player (0-86400000).
+- `volume` sets the active player volume (0-1).
+- `queue` replaces the upcoming queue (up to 100 snapshots) without touching the current track.
+- `radio_seed` restarts the active player in radio mode from that seed with an empty queue.
+
+At least one field is required. Success keeps `device_id`, increments `revision`,
+and sets the matching flag in `state` (`remote_seek`, `remote_volume`,
+`remote_queue`, `remote_radio`). The active client applies each flagged change
+once and then saves its real state with `PUT /v1/me/player`, which clears the
+flags and persists `radio_enabled`/`radio_seed`. Stale revisions or a changed
+active device return `409`; an offline target is rejected.
 
 ## Favorites, saved albums, favorite artists, statistics
 
@@ -336,8 +364,8 @@ facilities (browser support varies). No backend endpoint is needed for Bluetooth
 Remote command queues are retired: authenticated `GET`/`POST /v1/me/player/commands`
 and `DELETE /v1/me/player/commands/{id}` return `410 Gone`. Stop sending/polling or
 acknowledging commands; SSE data no longer contains `commands`. Legacy queue tables
-are retained but unused. Play/pause/seek run locally on the active client, which
-saves its resulting state via `PUT /v1/me/player`.
+are retained but unused. To pause or resume the current song without transferring
+ownership, send `PUT /v1/me/player/playing` with `{ "revision": 12, "device_id": "active-device-id", "playing": false }` (`true` to resume). The same target and revision checks as selection apply. The active client applies the new snapshot (`state.transport: true`) and saves its actual state via `PUT /v1/me/player`.
 
 Optional player snapshot fields `volume` (0–1), `shuffle` (boolean), `repeat`
 (`off`, `track`, `context`) default to 1, false, `off` when omitted. Clients must send these on subsequent writes

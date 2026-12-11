@@ -197,6 +197,8 @@ pub fn router<S: Clone + Send + Sync + 'static>(store: Arc<Store>) -> Router<S> 
         .route("/v1/me/player", get(handle).put(handle))
         .route("/v1/me/player/device", put(handle))
         .route("/v1/me/player/selection", put(handle))
+        .route("/v1/me/player/playing", put(handle))
+        .route("/v1/me/player/remote", put(handle))
         .route("/v1/me/tracks", get(handle).put(handle).delete(handle))
         .route("/v1/me/albums", get(handle).put(handle).delete(handle))
         .route("/v1/me/artists", get(handle).put(handle).delete(handle))
@@ -237,6 +239,8 @@ pub fn known_path(path: &str) -> bool {
             | "/v1/me/player"
             | "/v1/me/player/device"
             | "/v1/me/player/selection"
+            | "/v1/me/player/playing"
+            | "/v1/me/player/remote"
             | "/v1/me/tracks"
             | "/v1/me/albums"
             | "/v1/me/artists"
@@ -823,23 +827,89 @@ fn dispatch_with_cleanup(
             offset,
         ),
         ("GET", "/v1/me/player") => player(db, &user),
-        ("PUT", "/v1/me/player/selection") => {
+        ("PUT", "/v1/me/player/remote") => {
             let target = text(&input, "device_id", 64)?;
-            let song = track(&input["track"])?;
-            let queue = input["queue"].as_array().filter(|q| q.len() <= 100)
-                .ok_or_else(|| bad("invalid queue"))?.iter().map(track).collect::<Result<Vec<_>, _>>()?;
             let tx = db.transaction()?;
             let current = player(&tx, &user)?;
             if current["device_id"].as_str() != Some(target) || current["revision"] != input["revision"] { return Err(conflict()); }
             let online: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires_at>? AND last_seen>=?)", params![target,user,now(),now()-60], |r| r.get(0))?;
             if !online { return Err(bad("target device is offline")); }
             let mut state = current["state"].clone();
-            state["selection"] = json!(true);
-            state["track"] = song;
-            state["queue"] = json!(queue);
-            state["youtube_id"] = Value::Null;
-            state["position_ms"] = json!(0);
-            state["playing"] = json!(true);
+            if !state.is_object() { return Err(conflict()); }
+            let mut fresh = serde_json::Map::new();
+            for (key, value) in state.as_object().cloned().unwrap_or_default() {
+                fresh.insert(key, value);
+            }
+            fresh.insert("selection".into(), json!(false));
+            fresh.insert("transport".into(), json!(false));
+            fresh.insert("remote_seek".into(), json!(false));
+            fresh.insert("remote_volume".into(), json!(false));
+            fresh.insert("remote_queue".into(), json!(false));
+            fresh.insert("remote_radio".into(), json!(false));
+            let mut state = Value::Object(fresh);
+            let mut applied = false;
+            if let Some(position) = input.get("position_ms") {
+                state["position_ms"] = json!(position.as_u64().filter(|n| *n <= 86_400_000).ok_or_else(|| bad("invalid position_ms"))?);
+                state["remote_seek"] = json!(true);
+                applied = true;
+            }
+            if let Some(volume) = input.get("volume") {
+                state["volume"] = json!(volume.as_f64().filter(|n| (0.0..=1.0).contains(n)).ok_or_else(|| bad("volume must be 0..1"))?);
+                state["remote_volume"] = json!(true);
+                applied = true;
+            }
+            if let Some(queue) = input.get("queue") {
+                let queue = queue.as_array().filter(|q| q.len() <= 100).ok_or_else(|| bad("queue must be an array of at most 100 tracks"))?;
+                state["queue"] = json!(queue.iter().map(track).collect::<Result<Vec<_>, _>>()?);
+                state["remote_queue"] = json!(true);
+                applied = true;
+            }
+            if let Some(seed) = input.get("radio_seed") {
+                state["track"] = track(seed)?;
+                state["queue"] = json!([]);
+                state["youtube_id"] = Value::Null;
+                state["position_ms"] = json!(0);
+                state["playing"] = json!(true);
+                state["radio_enabled"] = json!(true);
+                state["radio_seed"] = seed.clone();
+                state["remote_radio"] = json!(true);
+                applied = true;
+            }
+            if !applied { return Err(bad("nothing to update")); }
+            tx.execute("UPDATE playback SET state=?, revision=revision+1, updated_at=? WHERE user_id=?", params![state.to_string(), now(), user])?;
+            let result = player(&tx, &user)?;
+            tx.commit()?;
+            Ok(result)
+        },
+        ("PUT", "/v1/me/player/selection" | "/v1/me/player/playing") => {
+            let target = text(&input, "device_id", 64)?;
+            let tx = db.transaction()?;
+            let current = player(&tx, &user)?;
+            if current["device_id"].as_str() != Some(target) || current["revision"] != input["revision"] { return Err(conflict()); }
+            let online: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires_at>? AND last_seen>=?)", params![target,user,now(),now()-60], |r| r.get(0))?;
+            if !online { return Err(bad("target device is offline")); }
+            let mut state = current["state"].clone();
+            if path.ends_with("/playing") {
+                let playing = input["playing"].as_bool().ok_or_else(|| bad("playing must be boolean"))?;
+                if !state["track"].is_object() { return Err(conflict()); }
+                if state["playing"] == true {
+                    let elapsed = (now() - current["updated_at"].as_i64().unwrap_or(now())).max(0);
+                    state["position_ms"] = json!((state["position_ms"].as_i64().unwrap_or(0) + elapsed * 1000).min(86_400_000));
+                }
+                state["transport"] = json!(true);
+                state["playing"] = json!(playing);
+            } else {
+                let song = track(&input["track"])?;
+                let queue = input["queue"].as_array().filter(|q| q.len() <= 100)
+                    .ok_or_else(|| bad("invalid queue"))?.iter().map(track).collect::<Result<Vec<_>, _>>()?;
+                state["transport"] = json!(false);
+                state["selection"] = json!(true);
+                state["track"] = song;
+                state["queue"] = json!(queue);
+                state["youtube_id"] = Value::Null;
+                state["position_ms"] = json!(0);
+                state["playing"] = json!(true);
+            }
             tx.execute("UPDATE playback SET state=?, revision=revision+1, updated_at=? WHERE user_id=?", params![state.to_string(), now(), user])?;
             let result = player(&tx, &user)?;
             tx.commit()?;
@@ -891,7 +961,9 @@ fn dispatch_with_cleanup(
                     .map_or(Some("off"), Value::as_str)
                     .filter(|s| matches!(*s, "off" | "track" | "context"))
                     .ok_or_else(|| bad("invalid repeat"))?;
-                let state = json!({"track":metadata,"youtube_id":video,"position_ms":position,"playing":playing,"queue":queue,"volume":volume,"shuffle":shuffle,"repeat":repeat});
+                let radio_enabled = state["radio_enabled"].as_bool().unwrap_or(false);
+                let radio_seed = state.get("radio_seed").cloned().unwrap_or(Value::Null);
+                let state = json!({"track":metadata,"youtube_id":video,"position_ms":position,"playing":playing,"queue":queue,"volume":volume,"shuffle":shuffle,"repeat":repeat,"radio_enabled":radio_enabled,"radio_seed":radio_seed,"remote_seek":false,"remote_volume":false,"remote_queue":false,"remote_radio":false,"transport":false,"selection":false});
                 if tx.execute("UPDATE playback SET device_id=?,revision=revision+1,state=?,updated_at=? WHERE user_id=? AND revision=? AND (device_id IS NULL OR device_id=?)",params![device,state.to_string(),now(),user,revision,device])? != 1 { return Err(conflict()); }
             }
             let result = player(&tx, &user)?;
@@ -1048,6 +1120,24 @@ mod tests {
         assert_eq!(selected["device_id"], pc["device_id"]);
         assert_eq!(selected["state"]["selection"], true);
         assert!(call(&mut db, "PUT", "/v1/me/player/selection", Some(a), request).is_err());
+        for (revision, playing) in [(3, false), (4, true)] {
+            let result = call(&mut db, "PUT", "/v1/me/player/playing", Some(a), json!({"revision":revision,"device_id":pc["device_id"],"playing":playing})).unwrap();
+            assert_eq!(result["device_id"], pc["device_id"]);
+            assert_eq!(result["state"]["playing"], playing);
+        }
+        // Remote edits touch position, volume, and radio without moving the output device.
+        let seek = call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":5,"device_id":pc["device_id"],"position_ms":45000,"volume":0.25})).unwrap();
+        assert_eq!(seek["device_id"], pc["device_id"]);
+        assert_eq!(seek["state"]["position_ms"], 45000);
+        assert_eq!(seek["state"]["volume"], 0.25);
+        assert_eq!(seek["state"]["remote_seek"], true);
+        assert_eq!(seek["state"]["remote_volume"], true);
+        let radio = call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":6,"device_id":pc["device_id"],"radio_seed":song()})).unwrap();
+        assert_eq!(radio["state"]["radio_enabled"], true);
+        assert_eq!(radio["state"]["remote_radio"], true);
+        assert_eq!(radio["state"]["playing"], true);
+        assert!(call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":6,"device_id":pc["device_id"],"position_ms":1})).is_err());
+        assert!(call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":7,"device_id":pc["device_id"]})).is_err());
         assert!(
             call(
                 &mut db,
@@ -1063,7 +1153,7 @@ mod tests {
             "PUT",
             "/v1/me/player",
             Some(b),
-            json!({"revision":3,"state":state}),
+            json!({"revision":7,"state":state}),
         )
         .unwrap();
         call(&mut db, "POST", "/v1/auth/logout", Some(b), json!({})).unwrap();
