@@ -197,7 +197,11 @@ writes receive `409`. On conflict, fetch fresh state; do not blindly retry an ol
 Clients subscribe to `GET /v1/me/events` (SSE, described below), or fall back to
 polling `GET /v1/me/player` every ~3–5 seconds while the player is open
 (and promptly on tab focus). Authenticated requests and SSE heartbeats heartbeat the current device;
-`online` means seen in the last 60 seconds. Poll slower or stop when not using
+`online` means seen in the last 60 seconds. An owning device that stops pinging
+(app closed, sleep, network loss) is released by the server: `GET /v1/me/player`
+returns `device_id: null` with `playing: false` and an incremented `revision`, so
+other devices stop mirroring a dead player and may claim playback normally.
+Poll slower or stop when not using
 the player. Player data is a snapshot: the server does not advance position,
 resolve YouTube videos, or execute audio commands.
 
@@ -242,7 +246,7 @@ A stale revision or changed active device returns `409`; an offline target is
 rejected. Refresh the snapshot instead of taking over automatically. Use
 `PUT /v1/me/player/device` only when the user explicitly switches output.
 
-### Remote queue, seek, volume, and radio
+### Remote queue and radio
 
 `PUT /v1/me/player/remote` changes the active device's playback without moving
 ownership. Send the current `revision` and `device_id` plus any of:
@@ -251,24 +255,20 @@ ownership. Send the current `revision` and `device_id` plus any of:
 {
   "revision": 12,
   "device_id": "active-device-id",
-  "position_ms": 90000,
-  "volume": 0.4,
   "queue": [ { "id": "next-track-id", "name": "Next", "artists": ["Artist"] } ],
   "radio_seed": { "id": "seed-track-id", "name": "Seed", "artists": ["Artist"] }
 }
 ```
 
-- `position_ms` seeks the active player (0-86400000).
-- `volume` sets the active player volume (0-1).
 - `queue` replaces the upcoming queue (up to 100 snapshots) without touching the current track.
 - `radio_seed` restarts the active player in radio mode from that seed with an empty queue.
 
 At least one field is required. Success keeps `device_id`, increments `revision`,
-and sets the matching flag in `state` (`remote_seek`, `remote_volume`,
-`remote_queue`, `remote_radio`). The active client applies each flagged change
-once and then saves its real state with `PUT /v1/me/player`, which clears the
-flags and persists `radio_enabled`/`radio_seed`. Stale revisions or a changed
-active device return `409`; an offline target is rejected.
+and sets the matching flag in `state` (`remote_queue`, `remote_radio`). The
+active client applies each flagged change once and then saves its real state
+with `PUT /v1/me/player`, which clears the flags and persists
+`radio_enabled`/`radio_seed`. Stale revisions or a changed active device return
+`409`; an offline target is rejected.
 
 ## Favorites, saved albums, favorite artists, statistics
 

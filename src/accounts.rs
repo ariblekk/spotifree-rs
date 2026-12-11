@@ -522,13 +522,37 @@ fn verify_user_password(db: &Connection, user: &str, password: &str) -> Result<(
 }
 
 fn player(db: &Connection, user: &str) -> ApiResult {
-    let (device, revision, state, updated): (Option<String>, i64, String, i64) = db.query_row(
+    let (mut device, mut revision, state, mut updated): (Option<String>, i64, String, i64) = db.query_row(
         "SELECT device_id, revision, state, updated_at FROM playback WHERE user_id=?",
         [user],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    let state: Value = serde_json::from_str(&state)
+    let mut state: Value = serde_json::from_str(&state)
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "stored playback invalid"))?;
+
+    // A device that stopped pinging (app closed, sleep, network gone) must not keep owning
+    // playback. Release it so other devices are not stuck mirroring a dead player.
+    if let Some(dev_id) = device.clone() {
+        let is_online: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND expires_at>? AND last_seen>=?)",
+                params![dev_id, now(), now() - 60],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !is_online {
+            state["playing"] = json!(false);
+            let stamp = now();
+            let _ = db.execute(
+                "UPDATE playback SET device_id=NULL, revision=revision+1, state=json_set(state,'$.playing',json('false')), updated_at=? WHERE user_id=?",
+                params![stamp, user],
+            );
+            device = None;
+            revision += 1;
+            updated = stamp;
+        }
+    }
+
     Ok(
         json!({"device_id":device,"revision":revision,"state":state,"updated_at":updated,"server_time":now()}),
     )
@@ -834,7 +858,7 @@ fn dispatch_with_cleanup(
             if current["device_id"].as_str() != Some(target) || current["revision"] != input["revision"] { return Err(conflict()); }
             let online: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires_at>? AND last_seen>=?)", params![target,user,now(),now()-60], |r| r.get(0))?;
             if !online { return Err(bad("target device is offline")); }
-            let mut state = current["state"].clone();
+            let state = current["state"].clone();
             if !state.is_object() { return Err(conflict()); }
             let mut fresh = serde_json::Map::new();
             for (key, value) in state.as_object().cloned().unwrap_or_default() {
@@ -842,22 +866,10 @@ fn dispatch_with_cleanup(
             }
             fresh.insert("selection".into(), json!(false));
             fresh.insert("transport".into(), json!(false));
-            fresh.insert("remote_seek".into(), json!(false));
-            fresh.insert("remote_volume".into(), json!(false));
             fresh.insert("remote_queue".into(), json!(false));
             fresh.insert("remote_radio".into(), json!(false));
             let mut state = Value::Object(fresh);
             let mut applied = false;
-            if let Some(position) = input.get("position_ms") {
-                state["position_ms"] = json!(position.as_u64().filter(|n| *n <= 86_400_000).ok_or_else(|| bad("invalid position_ms"))?);
-                state["remote_seek"] = json!(true);
-                applied = true;
-            }
-            if let Some(volume) = input.get("volume") {
-                state["volume"] = json!(volume.as_f64().filter(|n| (0.0..=1.0).contains(n)).ok_or_else(|| bad("volume must be 0..1"))?);
-                state["remote_volume"] = json!(true);
-                applied = true;
-            }
             if let Some(queue) = input.get("queue") {
                 let queue = queue.as_array().filter(|q| q.len() <= 100).ok_or_else(|| bad("queue must be an array of at most 100 tracks"))?;
                 state["queue"] = json!(queue.iter().map(track).collect::<Result<Vec<_>, _>>()?);
@@ -904,11 +916,15 @@ fn dispatch_with_cleanup(
                     .ok_or_else(|| bad("invalid queue"))?.iter().map(track).collect::<Result<Vec<_>, _>>()?;
                 state["transport"] = json!(false);
                 state["selection"] = json!(true);
+                state["remote_queue"] = json!(false);
+                state["remote_radio"] = json!(false);
                 state["track"] = song;
                 state["queue"] = json!(queue);
                 state["youtube_id"] = Value::Null;
                 state["position_ms"] = json!(0);
                 state["playing"] = json!(true);
+                state["radio_enabled"] = json!(false);
+                state["radio_seed"] = Value::Null;
             }
             tx.execute("UPDATE playback SET state=?, revision=revision+1, updated_at=? WHERE user_id=?", params![state.to_string(), now(), user])?;
             let result = player(&tx, &user)?;
@@ -963,7 +979,7 @@ fn dispatch_with_cleanup(
                     .ok_or_else(|| bad("invalid repeat"))?;
                 let radio_enabled = state["radio_enabled"].as_bool().unwrap_or(false);
                 let radio_seed = state.get("radio_seed").cloned().unwrap_or(Value::Null);
-                let state = json!({"track":metadata,"youtube_id":video,"position_ms":position,"playing":playing,"queue":queue,"volume":volume,"shuffle":shuffle,"repeat":repeat,"radio_enabled":radio_enabled,"radio_seed":radio_seed,"remote_seek":false,"remote_volume":false,"remote_queue":false,"remote_radio":false,"transport":false,"selection":false});
+                let state = json!({"track":metadata,"youtube_id":video,"position_ms":position,"playing":playing,"queue":queue,"volume":volume,"shuffle":shuffle,"repeat":repeat,"radio_enabled":radio_enabled,"radio_seed":radio_seed,"remote_queue":false,"remote_radio":false,"transport":false,"selection":false});
                 if tx.execute("UPDATE playback SET device_id=?,revision=revision+1,state=?,updated_at=? WHERE user_id=? AND revision=? AND (device_id IS NULL OR device_id=?)",params![device,state.to_string(),now(),user,revision,device])? != 1 { return Err(conflict()); }
             }
             let result = player(&tx, &user)?;
@@ -1125,18 +1141,16 @@ mod tests {
             assert_eq!(result["device_id"], pc["device_id"]);
             assert_eq!(result["state"]["playing"], playing);
         }
-        // Remote edits touch position, volume, and radio without moving the output device.
-        let seek = call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":5,"device_id":pc["device_id"],"position_ms":45000,"volume":0.25})).unwrap();
-        assert_eq!(seek["device_id"], pc["device_id"]);
-        assert_eq!(seek["state"]["position_ms"], 45000);
-        assert_eq!(seek["state"]["volume"], 0.25);
-        assert_eq!(seek["state"]["remote_seek"], true);
-        assert_eq!(seek["state"]["remote_volume"], true);
+        // Remote edits update queue and radio without moving the output device.
+        let edited_queue = call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":5,"device_id":pc["device_id"],"queue":[song()]})).unwrap();
+        assert_eq!(edited_queue["device_id"], pc["device_id"]);
+        assert_eq!(edited_queue["state"]["queue"].as_array().map(Vec::len), Some(1));
+        assert_eq!(edited_queue["state"]["remote_queue"], true);
         let radio = call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":6,"device_id":pc["device_id"],"radio_seed":song()})).unwrap();
         assert_eq!(radio["state"]["radio_enabled"], true);
         assert_eq!(radio["state"]["remote_radio"], true);
         assert_eq!(radio["state"]["playing"], true);
-        assert!(call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":6,"device_id":pc["device_id"],"position_ms":1})).is_err());
+        assert!(call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":6,"device_id":pc["device_id"],"queue":[]})).is_err());
         assert!(call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":7,"device_id":pc["device_id"]})).is_err());
         assert!(
             call(

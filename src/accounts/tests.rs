@@ -249,6 +249,49 @@ fn collections_stats_order_and_devices_are_private() {
     assert!(track(&json!({"source":null,"id":"dQw4w9WgXcQ"})).is_err());
 }
 #[test]
+fn offline_owner_is_released_so_other_devices_stop_mirroring() {
+    let store = Store::open(":memory:").unwrap();
+    let mut db = store.db.lock().unwrap();
+    let pc = login(&mut db, "alice");
+    let phone = login(&mut db, "alice");
+    let p = phone["token"].as_str().unwrap();
+    let c = pc["token"].as_str().unwrap();
+    let state = json!({"track":song("dQw4w9WgXcQ"),"youtube_id":"dQw4w9WgXcQ","position_ms":5000,"playing":true,"queue":[],"volume":1.0,"shuffle":false,"repeat":"off"});
+    call(
+        &mut db,
+        "PUT",
+        "/v1/me/player",
+        c,
+        json!({"revision":0,"state":state}),
+    )
+    .unwrap();
+    let owned = call(&mut db, "GET", "/v1/me/player", p, json!({})).unwrap();
+    assert_eq!(owned["device_id"], pc["device_id"]);
+    assert_eq!(owned["state"]["playing"], json!(true));
+
+    // The PC stops pinging: after the online window the server must release ownership.
+    db.execute(
+        "UPDATE sessions SET last_seen=unixepoch()-600 WHERE id=?",
+        [pc["device_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let released = call(&mut db, "GET", "/v1/me/player", p, json!({})).unwrap();
+    assert_eq!(released["device_id"], Value::Null);
+    assert_eq!(released["state"]["playing"], json!(false));
+    assert!(released["revision"].as_i64().unwrap() > owned["revision"].as_i64().unwrap());
+
+    // Any device may now claim playback without a 409 from the dead owner.
+    let claimed = call(
+        &mut db,
+        "PUT",
+        "/v1/me/player/device",
+        p,
+        json!({"revision":released["revision"],"device_id":phone["device_id"]}),
+    )
+    .unwrap();
+    assert_eq!(claimed["device_id"], phone["device_id"]);
+}
+#[test]
 fn retired_commands_do_not_affect_device_handoff() {
     let store = Store::open(":memory:").unwrap();
     let mut db = store.db.lock().unwrap();
@@ -314,8 +357,6 @@ fn retired_commands_do_not_affect_device_handoff() {
     for (key, value) in [
         ("radio_enabled", json!(false)),
         ("radio_seed", Value::Null),
-        ("remote_seek", json!(false)),
-        ("remote_volume", json!(false)),
         ("remote_queue", json!(false)),
         ("remote_radio", json!(false)),
         ("transport", json!(false)),
