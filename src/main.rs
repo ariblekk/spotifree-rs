@@ -56,8 +56,6 @@ enum Command {
         #[arg(long, default_value = "en")]
         language: String,
     },
-
-
 }
 
 #[tokio::main]
@@ -107,7 +105,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("anonymous:    {}", token.is_anonymous);
             println!("expires in:   {}s", token.expires_in_ms() / 1000);
         }
-
     }
 
     Ok(())

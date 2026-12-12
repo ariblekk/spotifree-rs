@@ -36,8 +36,8 @@ are `private, no-store`, including errors. Avoid browser localStorage for tokens
 - Use the production Compose non-root/read-only/capability restrictions. Protect
   `.env` and the database directory with OS permissions; never log bearer tokens.
   `.dockerignore` excludes env files, private-key files, and `.bak` files from builds.
-- Use a dedicated MinIO credential restricted to `avatars/*` in the avatar bucket.
-  Permit anonymous reads only, never anonymous writes or access to the MinIO console.
+- Use a dedicated S3 credential restricted to `avatars/*` in the avatar bucket.
+  Permit anonymous reads only, never anonymous writes or access to the storage console.
   Serve uploads on a separate origin with correct image MIME types and `nosniff`.
 - Image validation is currently magic-byte-only. Full decoding, dimension limits,
   and re-encoding remain a separate hardening task; do not claim uploads are sanitized.
@@ -85,15 +85,15 @@ with their username as display name and `null` avatar fields.
 `new_password` (12–128 bytes), and revokes all other device sessions by default
 (`revoke_other_sessions: true`, pausing playback if another device owned it).
 `DELETE /v1/me` requires `{"password": "<current password>"}` and cascades all
-user data plus cleans up any MinIO-uploaded avatar. Both endpoints share the
+user data plus cleans up any S3-uploaded avatar. Both endpoints share the
 per-IP 30-attempt/minute authentication budget.
 
-### Avatar uploads (self-hosted MinIO)
+### Avatar uploads (self-hosted S3)
 
-Set `MINIO_ENDPOINT`, `MINIO_BUCKET`, `MINIO_ACCESS_KEY`, and `MINIO_SECRET_KEY`
-(plus optional `MINIO_PUBLIC_URL` and `MINIO_REGION`, default `us-east-1`).
-Configure the MinIO bucket policy for public read on `avatars/*` so browsers can
-display `avatar_url` directly. If MinIO env vars are unset, `PUT`/`POST /v1/me/avatar`
+Set `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY`
+(plus optional `S3_PUBLIC_URL` and `S3_REGION`, default `us-east-1`).
+Configure the S3 bucket policy for public read on `avatars/*` so browsers can
+display `avatar_url` directly. If S3 env vars are unset, `PUT`/`POST /v1/me/avatar`
 returns `503`, while `avatar_url` and `avatar_seed` via `PATCH /v1/me` still work.
 
 ```sh
@@ -103,13 +103,13 @@ curl -X PUT http://localhost:8080/v1/me/avatar \
 ```
 
 Uploads accept raw PNG, JPEG, or WebP bytes (magic-byte verified, max 2 MiB; SVG
-rejected). Uploads retain a storage-work permit during the MinIO request and recheck
+rejected). Uploads retain a storage-work permit during the S3 request and recheck
 the session inside the save transaction; revoked/expired sessions cannot commit an
 avatar, and their newly uploaded object is removed best-effort. Signed storage
-requests never follow redirects; configure the final MinIO API URL, without URL
+requests never follow redirects; configure the final S3 API URL, without URL
 credentials, query parameters, or fragments. Image decoding/dimension checks are
 not implemented: magic bytes alone do not guarantee a valid image. Replacing, clearing (`DELETE /v1/me/avatar` or changing `avatar_url`
-via `PATCH /v1/me`), or deleting the account removes the previous MinIO object.
+via `PATCH /v1/me`), or deleting the account removes the previous S3 object.
 
 ## Endpoints
 
@@ -117,10 +117,10 @@ via `PATCH /v1/me`), or deleting the account removes the previous MinIO object.
 |---|---|---|
 | GET | `/v1/me` | Local profile: `id`, `username`, `name`, `avatar_url`, `avatar_seed`, `created_at` |
 | PATCH | `/v1/me` | Update any subset of `name`, `avatar_url` (HTTPS URL or `null`), `avatar_seed` (string or `null`) → updated profile |
-| DELETE | `/v1/me` | `{ "password": "<current password>" }` → permanently deletes account, sessions, playlists, history, library, and MinIO avatar |
+| DELETE | `/v1/me` | `{ "password": "<current password>" }` → permanently deletes account, sessions, playlists, history, library, and S3 avatar |
 | PATCH | `/v1/me/password` | `{ "current_password": "...", "new_password": "...", "revoke_other_sessions": true }` |
-| PUT / POST | `/v1/me/avatar` | Raw PNG/JPEG/WebP image body (up to 2 MiB) → uploads to self-hosted MinIO, updates `avatar_url`, deletes previous MinIO object |
-| DELETE | `/v1/me/avatar` | Clears `avatar_url` and deletes managed MinIO object → updated profile |
+| PUT / POST | `/v1/me/avatar` | Raw PNG/JPEG/WebP image body (up to 2 MiB) → uploads to self-hosted S3, updates `avatar_url`, deletes previous S3 object |
+| DELETE | `/v1/me/avatar` | Clears `avatar_url` and deletes managed S3 object → updated profile |
 | GET | `/v1/me/playlists` | Playlist summaries |
 | POST | `/v1/me/playlists` | `{ "name": "Favourites" }` → `id`, `name` |
 | GET | `/v1/me/playlists/{id}` | `id`, `name`, paginated `items` with `track`, `added_at` |
@@ -131,7 +131,7 @@ via `PATCH /v1/me`), or deleting the account removes the previous MinIO object.
 | GET | `/v1/me/history` | Entries (`event_id`, `track`, `played_at`, newest first) plus O(1) `total` count |
 | POST | `/v1/me/history` | `{ "event_id": "unique-play-event", "track": <metadata>, "played_at": <Unix seconds> }` |
 | DELETE | `/v1/me/history` | Clear caller's history |
-| GET | `/v1/me/export` | Whole account as one JSON document: `exported_at`, `profile`, `playlists` (with ordered `tracks`), `history`, `saved`, `devices`, `player`. Password hash, session token digests and the MinIO object key are never included |
+| GET | `/v1/me/export` | Whole account as one JSON document: `exported_at`, `profile`, `playlists` (with ordered `tracks`), `history`, `saved`, `devices`, `player`. Password hash, session token digests and the S3 object key are never included |
 | GET | `/v1/me/devices` | Session devices: `id`, `name`, `last_seen`, `online` |
 | GET | `/v1/me/player` | `{ device_id, revision, state, updated_at, server_time }` |
 | PUT | `/v1/me/player` | `{ "revision": <last revision>, "state": <state> }` |

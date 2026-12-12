@@ -886,14 +886,14 @@ fn profile_avatar_fields_password_change_and_account_delete() {
 }
 
 #[tokio::test]
-async fn minio_rejects_ambiguous_endpoints_and_signed_redirects() {
+async fn s3_rejects_ambiguous_endpoints_and_signed_redirects() {
     for endpoint in [
         "https://user:secret@example.com",
         "https://example.com?x=1",
         "https://example.com#x",
     ] {
         assert!(
-            minio::Minio::new(endpoint, "avatars", "key", "secret", "us-east-1", None).is_err()
+            s3::S3::new(endpoint, "avatars", "key", "secret", "us-east-1", None).is_err()
         );
     }
     let redirected = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -917,17 +917,17 @@ async fn minio_rejects_ambiguous_endpoints_and_signed_redirects() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let minio =
-        minio::Minio::new(&endpoint, "avatars", "key", "secret", "us-east-1", None).unwrap();
+    let s3 =
+        s3::S3::new(&endpoint, "avatars", "key", "secret", "us-east-1", None).unwrap();
     assert_eq!(
-        minio
+        s3
             .put("probe", Bytes::from_static(b"data"), "image/png")
             .await
             .unwrap_err()
             .0,
         StatusCode::BAD_GATEWAY
     );
-    minio.delete("probe").await;
+    s3.delete("probe").await;
     assert!(!redirected.load(std::sync::atomic::Ordering::SeqCst));
     task.abort();
 }
@@ -955,9 +955,9 @@ async fn avatar_upload_rechecks_revoked_sessions_and_bounds_inflight_work() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let mock_task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    let minio =
-        minio::Minio::new(&endpoint, "avatars", "key", "secret", "us-east-1", None).unwrap();
-    let store = Arc::new(Store::open(":memory:").unwrap().with_minio(Some(minio)));
+    let s3 =
+        s3::S3::new(&endpoint, "avatars", "key", "secret", "us-east-1", None).unwrap();
+    let store = Arc::new(Store::open(":memory:").unwrap().with_s3(Some(s3)));
     let account = login(&mut store.db.lock().unwrap(), "alice");
     let app: Router = router(store.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1002,25 +1002,25 @@ async fn avatar_upload_rechecks_revoked_sessions_and_bounds_inflight_work() {
 }
 
 #[tokio::test]
-async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
+async fn s3_avatar_upload_replace_delete_and_account_cleanup() {
     use std::collections::HashMap;
     // Image magic byte checks
     assert_eq!(
-        minio::detect_image(b"\x89PNG\r\n\x1a\nxxxx").unwrap(),
+        s3::detect_image(b"\x89PNG\r\n\x1a\nxxxx").unwrap(),
         ("image/png", "png")
     );
     assert_eq!(
-        minio::detect_image(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap(),
+        s3::detect_image(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap(),
         ("image/jpeg", "jpg")
     );
     assert_eq!(
-        minio::detect_image(b"RIFF1234WEBPxxxx").unwrap(),
+        s3::detect_image(b"RIFF1234WEBPxxxx").unwrap(),
         ("image/webp", "webp")
     );
-    assert!(minio::detect_image(b"").is_err());
-    assert!(minio::detect_image(b"<svg onload=alert(1)>").is_err());
+    assert!(s3::detect_image(b"").is_err());
+    assert!(s3::detect_image(b"<svg onload=alert(1)>").is_err());
 
-    // Mock MinIO HTTP server recording stored objects and verifying SigV4 headers
+    // Mock S3 HTTP server recording stored objects and verifying SigV4 headers
     let objects: Arc<Mutex<HashMap<String, (String, Vec<u8>)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let objects_srv = objects.clone();
@@ -1060,12 +1060,12 @@ async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
         },
     );
     let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let minio_endpoint = format!("http://{}", mock_listener.local_addr().unwrap());
+    let s3_endpoint = format!("http://{}", mock_listener.local_addr().unwrap());
     let mock_task =
         tokio::spawn(async move { axum::serve(mock_listener, mock_app).await.unwrap() });
 
-    let minio = minio::Minio::new(
-        &minio_endpoint,
+    let s3 = s3::S3::new(
+        &s3_endpoint,
         "spotifree-avatars",
         "testkey",
         "testsecret",
@@ -1074,8 +1074,8 @@ async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
     )
     .unwrap();
 
-    // First verify unconfigured MinIO returns 503
-    let unconfigured = Arc::new(Store::open(":memory:").unwrap().with_minio(None));
+    // First verify unconfigured S3 returns 503
+    let unconfigured = Arc::new(Store::open(":memory:").unwrap().with_s3(None));
     let u_token = {
         let mut db = unconfigured.db.lock().unwrap();
         login(&mut db, "alice")["token"]
@@ -1101,8 +1101,8 @@ async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
     );
     u_task.abort();
 
-    // Now test configured MinIO
-    let store = Arc::new(Store::open(":memory:").unwrap().with_minio(Some(minio)));
+    // Now test configured S3
+    let store = Arc::new(Store::open(":memory:").unwrap().with_s3(Some(s3)));
     let token = {
         let mut db = store.db.lock().unwrap();
         login(&mut db, "alice")["token"]
@@ -1180,7 +1180,7 @@ async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
         "image/jpeg"
     );
 
-    // PATCH /v1/me sending the SAME avatar_url + new name must NOT delete the MinIO object
+    // PATCH /v1/me sending the SAME avatar_url + new name must NOT delete the S3 object
     client
         .patch(format!("{base}/v1/me"))
         .bearer_auth(&token)
@@ -1192,7 +1192,7 @@ async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
         .unwrap();
     assert_eq!(objects.lock().unwrap().len(), 1);
 
-    // DELETE /v1/me/avatar clears avatar_url and removes object from MinIO
+    // DELETE /v1/me/avatar clears avatar_url and removes object from S3
     let cleared: Value = client
         .delete(format!("{base}/v1/me/avatar"))
         .bearer_auth(&token)
@@ -1207,7 +1207,7 @@ async fn minio_avatar_upload_replace_delete_and_account_cleanup() {
     assert!(cleared["avatar_url"].is_null());
     assert_eq!(objects.lock().unwrap().len(), 0);
 
-    // Upload WebP then DELETE /v1/me -> account deleted AND MinIO object cleaned up
+    // Upload WebP then DELETE /v1/me -> account deleted AND S3 object cleaned up
     client
         .put(format!("{base}/v1/me/avatar"))
         .bearer_auth(&token)

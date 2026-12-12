@@ -6,7 +6,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub(super) const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
-pub(super) struct Minio {
+pub(super) struct S3 {
     endpoint: String,
     host: String,
     path_prefix: String,
@@ -18,7 +18,7 @@ pub(super) struct Minio {
     http: reqwest::Client,
 }
 
-impl Minio {
+impl S3 {
     pub(super) fn from_env() -> Option<Self> {
         let env = |k: &str| {
             std::env::var(k)
@@ -27,13 +27,13 @@ impl Minio {
                 .filter(|s| !s.is_empty())
         };
         let (endpoint, bucket, access_key, secret_key) = (
-            env("MINIO_ENDPOINT")?,
-            env("MINIO_BUCKET")?,
-            env("MINIO_ACCESS_KEY")?,
-            env("MINIO_SECRET_KEY")?,
+            env("S3_ENDPOINT")?,
+            env("S3_BUCKET")?,
+            env("S3_ACCESS_KEY")?,
+            env("S3_SECRET_KEY")?,
         );
-        let region = env("MINIO_REGION").unwrap_or_else(|| "us-east-1".into());
-        let public_url = env("MINIO_PUBLIC_URL");
+        let region = env("S3_REGION").unwrap_or_else(|| "us-east-1".into());
+        let public_url = env("S3_PUBLIC_URL");
         match Self::new(
             &endpoint,
             &bucket,
@@ -44,7 +44,7 @@ impl Minio {
         ) {
             Ok(client) => Some(client),
             Err(err) => {
-                eprintln!("minio disabled: {err}");
+                eprintln!("s3 disabled: {err}");
                 None
             }
         }
@@ -63,10 +63,10 @@ impl Minio {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
         {
-            return Err("MINIO_BUCKET must be 3-63 lowercase letters, digits, dots, or hyphens");
+            return Err("S3_BUCKET must be 3-63 lowercase letters, digits, dots, or hyphens");
         }
         let parsed =
-            reqwest::Url::parse(endpoint).map_err(|_| "MINIO_ENDPOINT must be a valid URL")?;
+            reqwest::Url::parse(endpoint).map_err(|_| "S3_ENDPOINT must be a valid URL")?;
         if !matches!(parsed.scheme(), "http" | "https")
             || parsed.host_str().is_none()
             || !parsed.username().is_empty()
@@ -75,7 +75,7 @@ impl Minio {
             || parsed.fragment().is_some()
         {
             return Err(
-                "MINIO_ENDPOINT must use http or https without credentials, query, or fragment",
+                "S3_ENDPOINT must use http or https without credentials, query, or fragment",
             );
         }
         let host = match parsed.port() {
@@ -87,9 +87,9 @@ impl Minio {
         let public_url = match public_url {
             Some(url) => {
                 let p =
-                    reqwest::Url::parse(url).map_err(|_| "MINIO_PUBLIC_URL must be a valid URL")?;
+                    reqwest::Url::parse(url).map_err(|_| "S3_PUBLIC_URL must be a valid URL")?;
                 if !matches!(p.scheme(), "http" | "https") || p.host_str().is_none() {
-                    return Err("MINIO_PUBLIC_URL must use http or https");
+                    return Err("S3_PUBLIC_URL must use http or https");
                 }
                 url.trim_end_matches('/').to_string()
             }
@@ -165,14 +165,14 @@ impl Minio {
             .send()
             .await
             .map_err(|err| {
-                eprintln!("minio upload error: {err}");
+                eprintln!("s3 upload error: {err}");
                 ApiError(StatusCode::BAD_GATEWAY, "avatar storage upload failed")
             })?;
         if !resp.status().is_success() {
             let status = resp.status();
             let detail = resp.text().await.unwrap_or_default();
             eprintln!(
-                "minio upload rejected: {status} {}",
+                "s3 upload rejected: {status} {}",
                 detail.chars().take(300).collect::<String>()
             );
             return Err(ApiError(
@@ -200,11 +200,11 @@ impl Minio {
                 let status = resp.status();
                 let detail = resp.text().await.unwrap_or_default();
                 eprintln!(
-                    "minio delete returned {status} {}",
+                    "s3 delete returned {status} {}",
                     detail.chars().take(300).collect::<String>()
                 );
             }
-            Err(err) => eprintln!("minio delete error: {err}"),
+            Err(err) => eprintln!("s3 delete error: {err}"),
         }
     }
 }
@@ -231,7 +231,7 @@ pub(super) async fn upload_avatar(
 ) -> Result<axum::Json<Value>, ApiError> {
     let token = bearer(&headers).ok_or_else(unauthorized)?;
     let (content_type, ext) = detect_image(&body)?;
-    let minio = store.minio.clone().ok_or_else(|| {
+    let s3 = store.s3.clone().ok_or_else(|| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "avatar storage not configured",
@@ -260,7 +260,7 @@ pub(super) async fn upload_avatar(
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage task failed"))??;
 
     let key = format!("avatars/{user}/{}.{ext}", random_id()?);
-    let url = minio.put(&key, body, content_type).await?;
+    let url = s3.put(&key, body, content_type).await?;
 
     // Keep the permit through network I/O so slow storage cannot create unbounded uploads.
     let store_save = store.clone();
@@ -305,12 +305,12 @@ pub(super) async fn upload_avatar(
     let (out, old_key) = match saved {
         Ok(pair) => pair,
         Err(err) => {
-            minio.delete(&key).await;
+            s3.delete(&key).await;
             return Err(err);
         }
     };
     if let Some(old) = old_key {
-        minio.delete(&old).await;
+        s3.delete(&old).await;
     }
     let _ = store.events.send(user);
     Ok(axum::Json(out))
@@ -354,8 +354,8 @@ pub(super) async fn delete_avatar(
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage task failed"))??;
 
-    if let (Some(minio), Some(old)) = (&store.minio, old_key) {
-        minio.delete(&old).await;
+    if let (Some(s3), Some(old)) = (&store.s3, old_key) {
+        s3.delete(&old).await;
     }
     let _ = store.events.send(user);
     Ok(axum::Json(out))

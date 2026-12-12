@@ -28,8 +28,8 @@ mod auth;
 mod library;
 #[path = "accounts/live.rs"]
 mod live;
-#[path = "accounts/minio.rs"]
-mod minio;
+#[path = "accounts/s3.rs"]
+mod s3;
 
 pub struct Store {
     db: Mutex<Connection>,
@@ -38,7 +38,7 @@ pub struct Store {
     trusted_proxies: Vec<std::net::IpAddr>,
     events: tokio::sync::broadcast::Sender<String>,
     streams: Arc<tokio::sync::Semaphore>,
-    minio: Option<minio::Minio>,
+    s3: Option<s3::S3>,
 }
 
 type ApiResult = Result<Value, ApiError>;
@@ -164,13 +164,13 @@ impl Store {
             trusted_proxies: auth::trusted_proxies(),
             events: tokio::sync::broadcast::channel(256).0,
             streams: Arc::new(tokio::sync::Semaphore::new(256)),
-            minio: minio::Minio::from_env(),
+            s3: s3::S3::from_env(),
         })
     }
 
     #[cfg(test)]
-    fn with_minio(mut self, minio: Option<minio::Minio>) -> Self {
-        self.minio = minio;
+    fn with_s3(mut self, s3: Option<s3::S3>) -> Self {
+        self.s3 = s3;
         self
     }
 }
@@ -216,11 +216,11 @@ pub fn router<S: Clone + Send + Sync + 'static>(store: Arc<Store>) -> Router<S> 
     let avatar_routes = Router::new()
         .route(
             "/v1/me/avatar",
-            put(minio::upload_avatar)
-                .post(minio::upload_avatar)
-                .delete(minio::delete_avatar),
+            put(s3::upload_avatar)
+                .post(s3::upload_avatar)
+                .delete(s3::delete_avatar),
         )
-        .layer(DefaultBodyLimit::max(minio::MAX_AVATAR_BYTES));
+        .layer(DefaultBodyLimit::max(s3::MAX_AVATAR_BYTES));
     json_routes.merge(avatar_routes).with_state(store)
 }
 
@@ -364,8 +364,8 @@ async fn handle(
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage task failed"))??;
-    if let (Some(minio), Some(key)) = (&store.minio, cleanup_key) {
-        minio.delete(&key).await;
+    if let (Some(s3), Some(key)) = (&store.s3, cleanup_key) {
+        s3.delete(&key).await;
     }
     result.map(axum::Json)
 }
@@ -476,7 +476,7 @@ fn profile(db: &Connection, user: &str) -> ApiResult {
 
 /// Everything the account stores, minus secrets. One JSON document built by
 /// SQLite: the password hash and session token digests never leave the table,
-/// and the MinIO object key (`avatar_key`) stays server-side.
+/// and the S3 object key (`avatar_key`) stays server-side.
 fn export(db: &Connection, user: &str) -> ApiResult {
     let raw: String = db.query_row(
         "SELECT json_object(
@@ -522,11 +522,12 @@ fn verify_user_password(db: &Connection, user: &str, password: &str) -> Result<(
 }
 
 fn player(db: &Connection, user: &str) -> ApiResult {
-    let (mut device, mut revision, state, mut updated): (Option<String>, i64, String, i64) = db.query_row(
-        "SELECT device_id, revision, state, updated_at FROM playback WHERE user_id=?",
-        [user],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
+    let (mut device, mut revision, state, mut updated): (Option<String>, i64, String, i64) = db
+        .query_row(
+            "SELECT device_id, revision, state, updated_at FROM playback WHERE user_id=?",
+            [user],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
     let mut state: Value = serde_json::from_str(&state)
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "stored playback invalid"))?;
 
@@ -855,11 +856,19 @@ fn dispatch_with_cleanup(
             let target = text(&input, "device_id", 64)?;
             let tx = db.transaction()?;
             let current = player(&tx, &user)?;
-            if current["device_id"].as_str() != Some(target) || current["revision"] != input["revision"] { return Err(conflict()); }
+            if current["device_id"].as_str() != Some(target)
+                || current["revision"] != input["revision"]
+            {
+                return Err(conflict());
+            }
             let online: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires_at>? AND last_seen>=?)", params![target,user,now(),now()-60], |r| r.get(0))?;
-            if !online { return Err(bad("target device is offline")); }
+            if !online {
+                return Err(bad("target device is offline"));
+            }
             let state = current["state"].clone();
-            if !state.is_object() { return Err(conflict()); }
+            if !state.is_object() {
+                return Err(conflict());
+            }
             let mut fresh = serde_json::Map::new();
             for (key, value) in state.as_object().cloned().unwrap_or_default() {
                 fresh.insert(key, value);
@@ -871,7 +880,10 @@ fn dispatch_with_cleanup(
             let mut state = Value::Object(fresh);
             let mut applied = false;
             if let Some(queue) = input.get("queue") {
-                let queue = queue.as_array().filter(|q| q.len() <= 100).ok_or_else(|| bad("queue must be an array of at most 100 tracks"))?;
+                let queue = queue
+                    .as_array()
+                    .filter(|q| q.len() <= 100)
+                    .ok_or_else(|| bad("queue must be an array of at most 100 tracks"))?;
                 state["queue"] = json!(queue.iter().map(track).collect::<Result<Vec<_>, _>>()?);
                 state["remote_queue"] = json!(true);
                 applied = true;
@@ -887,33 +899,56 @@ fn dispatch_with_cleanup(
                 state["remote_radio"] = json!(true);
                 applied = true;
             }
-            if !applied { return Err(bad("nothing to update")); }
-            tx.execute("UPDATE playback SET state=?, revision=revision+1, updated_at=? WHERE user_id=?", params![state.to_string(), now(), user])?;
+            if !applied {
+                return Err(bad("nothing to update"));
+            }
+            tx.execute(
+                "UPDATE playback SET state=?, revision=revision+1, updated_at=? WHERE user_id=?",
+                params![state.to_string(), now(), user],
+            )?;
             let result = player(&tx, &user)?;
             tx.commit()?;
             Ok(result)
-        },
+        }
         ("PUT", "/v1/me/player/selection" | "/v1/me/player/playing") => {
             let target = text(&input, "device_id", 64)?;
             let tx = db.transaction()?;
             let current = player(&tx, &user)?;
-            if current["device_id"].as_str() != Some(target) || current["revision"] != input["revision"] { return Err(conflict()); }
+            if current["device_id"].as_str() != Some(target)
+                || current["revision"] != input["revision"]
+            {
+                return Err(conflict());
+            }
             let online: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires_at>? AND last_seen>=?)", params![target,user,now(),now()-60], |r| r.get(0))?;
-            if !online { return Err(bad("target device is offline")); }
+            if !online {
+                return Err(bad("target device is offline"));
+            }
             let mut state = current["state"].clone();
             if path.ends_with("/playing") {
-                let playing = input["playing"].as_bool().ok_or_else(|| bad("playing must be boolean"))?;
-                if !state["track"].is_object() { return Err(conflict()); }
+                let playing = input["playing"]
+                    .as_bool()
+                    .ok_or_else(|| bad("playing must be boolean"))?;
+                if !state["track"].is_object() {
+                    return Err(conflict());
+                }
                 if state["playing"] == true {
                     let elapsed = (now() - current["updated_at"].as_i64().unwrap_or(now())).max(0);
-                    state["position_ms"] = json!((state["position_ms"].as_i64().unwrap_or(0) + elapsed * 1000).min(86_400_000));
+                    state["position_ms"] = json!(
+                        (state["position_ms"].as_i64().unwrap_or(0) + elapsed * 1000)
+                            .min(86_400_000)
+                    );
                 }
                 state["transport"] = json!(true);
                 state["playing"] = json!(playing);
             } else {
                 let song = track(&input["track"])?;
-                let queue = input["queue"].as_array().filter(|q| q.len() <= 100)
-                    .ok_or_else(|| bad("invalid queue"))?.iter().map(track).collect::<Result<Vec<_>, _>>()?;
+                let queue = input["queue"]
+                    .as_array()
+                    .filter(|q| q.len() <= 100)
+                    .ok_or_else(|| bad("invalid queue"))?
+                    .iter()
+                    .map(track)
+                    .collect::<Result<Vec<_>, _>>()?;
                 state["transport"] = json!(false);
                 state["selection"] = json!(true);
                 state["remote_queue"] = json!(false);
@@ -926,11 +961,14 @@ fn dispatch_with_cleanup(
                 state["radio_enabled"] = json!(false);
                 state["radio_seed"] = Value::Null;
             }
-            tx.execute("UPDATE playback SET state=?, revision=revision+1, updated_at=? WHERE user_id=?", params![state.to_string(), now(), user])?;
+            tx.execute(
+                "UPDATE playback SET state=?, revision=revision+1, updated_at=? WHERE user_id=?",
+                params![state.to_string(), now(), user],
+            )?;
             let result = player(&tx, &user)?;
             tx.commit()?;
             Ok(result)
-        },
+        }
         ("PUT", "/v1/me/player") | ("PUT", "/v1/me/player/device") => {
             let revision = input["revision"]
                 .as_i64()
@@ -1132,26 +1170,75 @@ mod tests {
         assert_eq!(moved["state"]["position_ms"], 12000);
         // Selection from another session changes the song, never the output device.
         let request = json!({"revision":2,"device_id":pc["device_id"],"track":song(),"queue":[]});
-        let selected = call(&mut db, "PUT", "/v1/me/player/selection", Some(a), request.clone()).unwrap();
+        let selected = call(
+            &mut db,
+            "PUT",
+            "/v1/me/player/selection",
+            Some(a),
+            request.clone(),
+        )
+        .unwrap();
         assert_eq!(selected["device_id"], pc["device_id"]);
         assert_eq!(selected["state"]["selection"], true);
         assert!(call(&mut db, "PUT", "/v1/me/player/selection", Some(a), request).is_err());
         for (revision, playing) in [(3, false), (4, true)] {
-            let result = call(&mut db, "PUT", "/v1/me/player/playing", Some(a), json!({"revision":revision,"device_id":pc["device_id"],"playing":playing})).unwrap();
+            let result = call(
+                &mut db,
+                "PUT",
+                "/v1/me/player/playing",
+                Some(a),
+                json!({"revision":revision,"device_id":pc["device_id"],"playing":playing}),
+            )
+            .unwrap();
             assert_eq!(result["device_id"], pc["device_id"]);
             assert_eq!(result["state"]["playing"], playing);
         }
         // Remote edits update queue and radio without moving the output device.
-        let edited_queue = call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":5,"device_id":pc["device_id"],"queue":[song()]})).unwrap();
+        let edited_queue = call(
+            &mut db,
+            "PUT",
+            "/v1/me/player/remote",
+            Some(a),
+            json!({"revision":5,"device_id":pc["device_id"],"queue":[song()]}),
+        )
+        .unwrap();
         assert_eq!(edited_queue["device_id"], pc["device_id"]);
-        assert_eq!(edited_queue["state"]["queue"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            edited_queue["state"]["queue"].as_array().map(Vec::len),
+            Some(1)
+        );
         assert_eq!(edited_queue["state"]["remote_queue"], true);
-        let radio = call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":6,"device_id":pc["device_id"],"radio_seed":song()})).unwrap();
+        let radio = call(
+            &mut db,
+            "PUT",
+            "/v1/me/player/remote",
+            Some(a),
+            json!({"revision":6,"device_id":pc["device_id"],"radio_seed":song()}),
+        )
+        .unwrap();
         assert_eq!(radio["state"]["radio_enabled"], true);
         assert_eq!(radio["state"]["remote_radio"], true);
         assert_eq!(radio["state"]["playing"], true);
-        assert!(call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":6,"device_id":pc["device_id"],"queue":[]})).is_err());
-        assert!(call(&mut db, "PUT", "/v1/me/player/remote", Some(a), json!({"revision":7,"device_id":pc["device_id"]})).is_err());
+        assert!(
+            call(
+                &mut db,
+                "PUT",
+                "/v1/me/player/remote",
+                Some(a),
+                json!({"revision":6,"device_id":pc["device_id"],"queue":[]})
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                &mut db,
+                "PUT",
+                "/v1/me/player/remote",
+                Some(a),
+                json!({"revision":7,"device_id":pc["device_id"]})
+            )
+            .is_err()
+        );
         assert!(
             call(
                 &mut db,
@@ -1189,7 +1276,7 @@ mod tests {
     #[tokio::test]
     async fn http_routes_require_local_bearer_sessions() {
         let store = Arc::new(Store::open(":memory:").unwrap());
-        let app: Router = router(store);
+        let app: Router = router(store.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1335,6 +1422,121 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(saved["name"], "Éna 🌙");
+
+        let playlist: Value = client
+            .post(format!("{base}/v1/me/playlists"))
+            .bearer_auth(token)
+            .json(&json!({"name":"Private playlist"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let other = {
+            let mut db = store.db.lock().unwrap();
+            let credentials = json!({"username":"other_user","password":"long-test-password","device_name":"Other"});
+            call(
+                &mut db,
+                "POST",
+                "/v1/auth/register",
+                None,
+                credentials.clone(),
+            )
+            .unwrap();
+            call(&mut db, "POST", "/v1/auth/login", None, credentials).unwrap()
+        };
+        let path = format!(
+            "{base}/v1/me/playlists/{}",
+            playlist["id"].as_str().unwrap()
+        );
+        for (method, url, body) in [
+            (Method::GET, path.clone(), json!({})),
+            (Method::PATCH, path.clone(), json!({"name":"Stolen"})),
+            (Method::DELETE, path.clone(), json!({})),
+            (
+                Method::POST,
+                format!("{path}/tracks"),
+                json!({"track":song()}),
+            ),
+        ] {
+            assert_eq!(
+                client
+                    .request(method, url)
+                    .bearer_auth(other["token"].as_str().unwrap())
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let untouched: Value = client
+            .get(&path)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(untouched["name"], "Private playlist");
+        assert!(untouched["items"].as_array().unwrap().is_empty());
+
+        for invalid in ["", "invalid-token"] {
+            assert_eq!(
+                client
+                    .get(format!("{base}/v1/me"))
+                    .bearer_auth(invalid)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        client
+            .post(format!("{base}/v1/auth/logout"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/me"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET expires_at=0 WHERE id=?",
+                [other["device_id"].as_str().unwrap()],
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/me"))
+                .bearer_auth(other["token"].as_str().unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
         server.abort();
     }
 

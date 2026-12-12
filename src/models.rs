@@ -168,12 +168,15 @@ pub fn parse_charts(country: &str, data: &Value) -> Charts {
 
         match content_id {
             "CHARTS" => charts.charts = items.iter().filter_map(|item| parse_chart(item)).collect(),
-            "TRENDING_SONGS" => charts.trending = items.iter().filter_map(|item| parse_track(item)).collect(),
+            "TRENDING_SONGS" => {
+                charts.trending = items.iter().filter_map(|item| parse_track(item)).collect()
+            }
             "POPULAR_ALBUMS" => {
                 charts.popular_albums = items.iter().filter_map(|item| parse_album(item)).collect()
             }
             "POPULAR_ARTISTS" => {
-                charts.popular_artists = items.iter().filter_map(|item| parse_artist(item)).collect()
+                charts.popular_artists =
+                    items.iter().filter_map(|item| parse_artist(item)).collect()
             }
             _ => {}
         }
@@ -234,7 +237,11 @@ fn parse_chart(value: &Value) -> Option<Chart> {
 
     let frequency = image
         .as_deref()
-        .and_then(|url| ["daily", "weekly", "monthly"].into_iter().find(|f| url.contains(&format!("/{f}/"))))
+        .and_then(|url| {
+            ["daily", "weekly", "monthly"]
+                .into_iter()
+                .find(|f| url.contains(&format!("/{f}/")))
+        })
         .or_else(|| {
             let description = description.as_deref().unwrap_or_default().to_lowercase();
             ["daily", "weekly", "monthly"]
@@ -353,7 +360,10 @@ pub fn parse_search(query: &str, data: &Value) -> SearchResults {
 /// Parse the browse/explore grid from a search page's `initialState`.
 pub fn parse_browse_categories(data: &Value) -> Vec<BrowseCategory> {
     let mut categories = Vec::new();
-    let Some(sections) = data.pointer("/browse/grid/sections").and_then(Value::as_array) else {
+    let Some(sections) = data
+        .pointer("/browse/grid/sections")
+        .and_then(Value::as_array)
+    else {
         return categories;
     };
 
@@ -380,8 +390,14 @@ pub fn parse_browse_categories(data: &Value) -> Vec<BrowseCategory> {
             categories.push(BrowseCategory {
                 id,
                 title: title.to_string(),
-                color: item.get("color").and_then(Value::as_str).map(str::to_string),
-                image_url: item.get("imageUrl").and_then(Value::as_str).map(str::to_string),
+                color: item
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                image_url: item
+                    .get("imageUrl")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 href: href.to_string(),
             });
         }
@@ -417,13 +433,28 @@ pub fn parse_genre_page(id: &str, data: &Value) -> Option<GenrePage> {
             if let Some(raw_items) = sec.get("items").and_then(Value::as_array) {
                 for item in raw_items {
                     if let Some(item_title) = item.get("title").and_then(Value::as_str) {
-                        let href = item.get("href").and_then(Value::as_str).unwrap_or_default().to_string();
-                        let description = item.get("description").and_then(Value::as_str).map(str::to_string);
-                        let image_url = item.get("imageUrl").and_then(Value::as_str).map(str::to_string);
+                        let href = item
+                            .get("href")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let description = item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let image_url = item
+                            .get("imageUrl")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
                         let followers = item.get("followers").and_then(Value::as_u64);
-                        let artists = item.get("artistsNames").and_then(Value::as_array).map(|arr| {
-                            arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
-                        });
+                        let artists =
+                            item.get("artistsNames")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect()
+                                });
 
                         items.push(GenreItem {
                             title: item_title.to_string(),
@@ -730,7 +761,10 @@ mod tests {
         assert_eq!(categories[0].id, "0JQ5DAqbMKFziKOShCi009");
         assert_eq!(categories[0].title, "Anime");
         assert_eq!(categories[0].color.as_deref(), Some("#0d73ec"));
-        assert_eq!(categories[0].image_url.as_deref(), Some("https://i.scdn.co/image/anime.jpg"));
+        assert_eq!(
+            categories[0].image_url.as_deref(),
+            Some("https://i.scdn.co/image/anime.jpg")
+        );
         assert_eq!(categories[1].id, "0JQ5DAqbMKFAjfauKLOZiv");
         assert_eq!(categories[1].title, "Punk");
     }
@@ -767,8 +801,9 @@ mod tests {
         assert_eq!(page.sections[0].items.len(), 1);
         assert_eq!(page.sections[0].items[0].title, "Anime Now");
         assert_eq!(page.sections[0].items[0].followers, Some(1500000));
-        assert_eq!(page.sections[0].items[0].href, "/playlist/37i9dQZF1DX6uhv2X9VqT5");
+        assert_eq!(
+            page.sections[0].items[0].href,
+            "/playlist/37i9dQZF1DX6uhv2X9VqT5"
+        );
     }
-
-
 }

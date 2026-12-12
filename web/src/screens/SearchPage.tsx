@@ -12,6 +12,8 @@ import {
 import type { SearchResults } from "@/lib/api";
 import { apiUrl, duration, spotifyUrl } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import AccountPanel, { useAccount } from "@/components/AccountPanel";
+import type { Track } from "@/lib/api";
 
 type TabKey = "tracks" | "artists" | "albums" | "playlists";
 
@@ -142,6 +144,7 @@ const TABS: Tab[] = [
 const IDLE = "anonymous web-player backend";
 
 export default function SearchPage() {
+  const account = useAccount();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const [query, setQuery] = useState(() => params.get("q") ?? "");
@@ -235,6 +238,7 @@ export default function SearchPage() {
 
   return (
     <main className="mx-auto max-w-[1400px] px-6 pb-20 max-sm:px-4 max-sm:pb-15">
+      <AccountPanel account={account} />
       <p className="mt-5 text-[15px] text-muted-foreground">{status}</p>
 
       <form
@@ -378,6 +382,21 @@ export default function SearchPage() {
                             loading="lazy"
                             src={item.image || undefined}
                           />
+                          {tab.key === "tracks" && account.token ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={account.busy}
+                              aria-label={`Save ${item.name} to favorites`}
+                              onKeyDown={(event) => event.stopPropagation()}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void account.save(item as Track);
+                              }}
+                            >
+                              Save
+                            </Button>
+                          ) : null}
                           <span
                             className="truncate font-bold text-foreground"
                             title={column.value(item)}

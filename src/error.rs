@@ -59,8 +59,7 @@ mod tests {
             .is_discovery_stale()
         );
         assert!(
-            Error::NoData(r#"[{"message":"PersistedQueryNotFound"}]"#.into())
-                .is_discovery_stale()
+            Error::NoData(r#"[{"message":"PersistedQueryNotFound"}]"#.into()).is_discovery_stale()
         );
 
         assert!(

@@ -32,8 +32,7 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 
 const SSR_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 
-const TEXT_ACCEPT: &str =
-    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const TEXT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
 const TOKEN_REFRESH_BUFFER_MS: i64 = 60_000;
 
@@ -558,7 +557,10 @@ impl Session {
         let variables = json!({ "uri": format!("spotify:track:{id}") });
 
         self.query_with_fallbacks(
-            &["internalLinkRecommenderTrack", "seoRecommendedTrackPlaylistDesktop"],
+            &[
+                "internalLinkRecommenderTrack",
+                "seoRecommendedTrackPlaylistDesktop",
+            ],
             &variables,
         )
         .await
@@ -706,12 +708,7 @@ impl Session {
     /// for a global market the hub lists the *local* charts, which are shown
     /// using the global artwork names (`Top 50 - <market>`, `Top Songs -
     /// <market>`). The artwork names are stable, so they drive the choice.
-    pub async fn charts(
-        &self,
-        country: &str,
-        top: Option<&str>,
-        limit: usize,
-    ) -> Result<Charts> {
+    pub async fn charts(&self, country: &str, top: Option<&str>, limit: usize) -> Result<Charts> {
         let country = country.trim().to_uppercase();
 
         if country.len() != 2 || !country.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -731,11 +728,23 @@ impl Session {
 
         // The hub lists both the market's charts and the global ones; pick the
         // right pair instead of trusting the shelf order.
-        let wanted = if country == GLOBAL_HUB { "global" } else { "local" };
-        if charts.charts.iter().any(|chart| market_of(chart) == Some("global"))
-            && charts.charts.iter().any(|chart| market_of(chart) == Some("local"))
+        let wanted = if country == GLOBAL_HUB {
+            "global"
+        } else {
+            "local"
+        };
+        if charts
+            .charts
+            .iter()
+            .any(|chart| market_of(chart) == Some("global"))
+            && charts
+                .charts
+                .iter()
+                .any(|chart| market_of(chart) == Some("local"))
         {
-            charts.charts.retain(|chart| market_of(chart) == Some(wanted));
+            charts
+                .charts
+                .retain(|chart| market_of(chart) == Some(wanted));
         }
 
         let daily = top != Some("alltime");
@@ -758,7 +767,14 @@ impl Session {
             return Ok(charts);
         };
 
-        relabel(&mut chart, if country == GLOBAL_HUB { "Global" } else { "Indonesia" });
+        relabel(
+            &mut chart,
+            if country == GLOBAL_HUB {
+                "Global"
+            } else {
+                "Indonesia"
+            },
+        );
 
         let payload = self.playlist(&chart.id).await.unwrap_or(Value::Null);
 
@@ -804,8 +820,7 @@ impl Session {
             .await?;
         let html = ensure_ok(response).await?.text().await?;
         let state = extract_script_base64(&html, "initialState")?;
-        parse_genre_page(id, &state)
-            .ok_or_else(|| Error::Protocol(format!("genre {id} not found")))
+        parse_genre_page(id, &state).ok_or_else(|| Error::Protocol(format!("genre {id} not found")))
     }
 
     /// Fetch every page of a paginated collection and merge the pages into the
@@ -1115,6 +1130,4 @@ mod tests {
         assert!(find_isrc(b"1B1234567890").is_none());
         assert!(find_isrc(b"AB123456789").is_none());
     }
-
-
 }

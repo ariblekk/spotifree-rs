@@ -676,22 +676,22 @@ export default function DocsPage() {
           </Endpoint>
           <Endpoint method="PUT" path="/v1/me/avatar">
             Upload a raw PNG, JPEG, or WebP image body (magic-byte verified, max
-            2 MiB; also accepts <code>POST</code>) to your self-hosted MinIO
-            bucket (<code>MINIO_ENDPOINT</code>, <code>MINIO_BUCKET</code>,{" "}
-            <code>MINIO_ACCESS_KEY</code>, <code>MINIO_SECRET_KEY</code>,
-            optional <code>MINIO_PUBLIC_URL</code>). Updates{" "}
+            2 MiB; also accepts <code>POST</code>) to your self-hosted S3
+            bucket (<code>S3_ENDPOINT</code>, <code>S3_BUCKET</code>,{" "}
+            <code>S3_ACCESS_KEY</code>, <code>S3_SECRET_KEY</code>,
+            optional <code>S3_PUBLIC_URL</code>). Updates{" "}
             <code>avatar_url</code>, deletes the previous managed object, and
-            returns the updated profile. Returns <code>503</code> when MinIO is
+            returns the updated profile. Returns <code>503</code> when S3 is
             not configured. The session is checked again before saving; revoked or
             expired sessions cannot commit uploads. In-flight uploads share the bounded
-            storage-work budget. Signed MinIO requests do not follow redirects: use
+            storage-work budget. Signed S3 requests do not follow redirects: use
             the final API endpoint without URL credentials, query, or fragment.
             Magic bytes do not guarantee valid/sanitized images; decoding and dimension
             checks are not implemented. Use a separate public-read-only avatar origin.
             <Code>{`curl -X PUT "${BASE}/v1/me/avatar" \\\n  -H 'Authorization: Bearer <local-token>' \\\n  --data-binary @avatar.png`}</Code>
           </Endpoint>
           <Endpoint method="DELETE" path="/v1/me/avatar">
-            Clears <code>avatar_url</code>, deletes the managed MinIO object if
+            Clears <code>avatar_url</code>, deletes the managed S3 object if
             present, and returns the updated profile.
           </Endpoint>
           <Endpoint method="PATCH" path="/v1/me/password">
@@ -714,7 +714,7 @@ export default function DocsPage() {
           <Endpoint method="DELETE" path="/v1/me">
             Permanently delete the authenticated account, cascading all
             sessions, playlists, history, library items, playback state, and
-            cleaning up any managed MinIO avatar. Requires current password
+            cleaning up any managed S3 avatar. Requires current password
             confirmation.
             <Code>{'{"password":"current-long-password"}'}</Code>
           </Endpoint>
