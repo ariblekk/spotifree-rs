@@ -368,7 +368,7 @@
           "catalogue"
         ],
         "summary": "Lyrics for a track",
-        "description": "Admin-uploaded PocketBase lyrics take priority (source: blexsy, isrc: null). If absent, resolve from lrc.red by ISRC and LRCLIB; provider results are cached internally for 6 hours. HTTP responses use private, no-store. A provider miss is lyrics: null. PocketBase storage failures return 500 rather than silently using stale lyrics.",
+        "description": "Published lyrics take priority (source: blexsy, isrc: null). If absent, query BiniLyrics, lrc.red, BetterLyrics and LyricsPlus concurrently in that priority order: prefer word-sync, then line-sync. LRCLIB is the final fallback. Unsynced provider results (including plain-only and instrumental records) are discarded; no synced match returns lyrics: null. Published lyrics stay unchanged. TTML and structured word timings are converted to enhanced LRC in the existing synced field. Provider results are cached internally for 6 hours. HTTP responses use private, no-store. A provider miss is lyrics: null. PocketBase storage failures return 500 rather than silently using stale lyrics.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Id"
@@ -841,7 +841,8 @@
         "tags": [
           "accounts"
         ],
-        "summary": "Create a local account",
+        "summary": "Create an app account and device session",
+        "description": "App accounts are independent of Spotify. Returns profile plus an opaque bearer session, just like login. Username is case-insensitive; password must be 8-128 UTF-8 bytes. Send device_name (defaults to Web if omitted). Never call PocketBase directly.",
         "requestBody": {
           "required": true,
           "content": {
@@ -850,8 +851,7 @@
                 "type": "object",
                 "required": [
                   "username",
-                  "password",
-                  "device_name"
+                  "password"
                 ],
                 "properties": {
                   "username": {
@@ -867,7 +867,8 @@
                   "device_name": {
                     "type": "string",
                     "maxLength": 80,
-                    "example": "Phone"
+                    "example": "Phone",
+                    "description": "Nonblank label up to 80 UTF-8 bytes; defaults to Web if omitted"
                   },
                   "name": {
                     "type": "string",
@@ -881,22 +882,11 @@
         },
         "responses": {
           "200": {
-            "description": "Created",
+            "description": "Profile and newly created device session",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "username": {
-                      "type": "string"
-                    },
-                    "name": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/AccountSession"
                 }
               }
             }
@@ -913,6 +903,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
           }
         }
       }
@@ -923,7 +916,7 @@
           "accounts"
         ],
         "summary": "Start a device session",
-        "description": "Each login is its own device session, at most 20 per account. Tokens expire 30 days after login.",
+        "description": "Each login creates its own opaque bearer token and device session, at most 20 per account. Tokens expire 30 days after login; expires_at uses Unix seconds. Send Authorization: Bearer <token> on /v1/me/* and logout. No refresh endpoint: log in again after expiry/revocation. Unknown username and wrong password return 401. This token is an opaque account session, not a PocketBase JWT. Login allows 10 attempts per normalized username/minute and shares 30 attempts per IP/minute across authentication operations; obey Retry-After on 429.",
         "requestBody": {
           "required": true,
           "content": {
@@ -932,8 +925,7 @@
                 "type": "object",
                 "required": [
                   "username",
-                  "password",
-                  "device_name"
+                  "password"
                 ],
                 "properties": {
                   "username": {
@@ -944,7 +936,8 @@
                   },
                   "device_name": {
                     "type": "string",
-                    "maxLength": 80
+                    "maxLength": 80,
+                    "description": "Nonblank label up to 80 UTF-8 bytes; defaults to Web if omitted"
                   }
                 }
               }
@@ -953,27 +946,11 @@
         },
         "responses": {
           "200": {
-            "description": "Session",
+            "description": "Profile and newly created device session",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "token": {
-                      "type": "string"
-                    },
-                    "token_type": {
-                      "type": "string",
-                      "const": "Bearer"
-                    },
-                    "expires_at": {
-                      "type": "integer",
-                      "description": "Unix seconds"
-                    },
-                    "device_id": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/AccountSession"
                 }
               }
             }
@@ -983,6 +960,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
           }
         }
       }
@@ -1025,33 +1005,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "username": {
-                      "type": "string"
-                    },
-                    "name": {
-                      "type": "string"
-                    },
-                    "avatar_url": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "avatar_seed": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "created_at": {
-                      "type": "integer"
-                    }
-                  }
+                  "$ref": "#/components/schemas/AccountProfile"
                 }
               }
             }
@@ -2250,13 +2204,79 @@
             "type": "integer"
           }
         }
+      },
+      "AccountProfile": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "avatar_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "avatar_seed": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "integer"
+          }
+        }
+      },
+      "AccountSession": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/AccountProfile"
+          },
+          {
+            "type": "object",
+            "required": [
+              "token",
+              "token_type",
+              "expires_at",
+              "device_id",
+              "user"
+            ],
+            "properties": {
+              "token": {
+                "type": "string",
+                "description": "Opaque secret; send as Authorization: Bearer <token>"
+              },
+              "token_type": {
+                "type": "string",
+                "const": "Bearer"
+              },
+              "expires_at": {
+                "type": "integer",
+                "description": "Unix seconds; 30 days after login"
+              },
+              "device_id": {
+                "type": "string"
+              },
+              "user": {
+                "$ref": "#/components/schemas/AccountProfile"
+              }
+            }
+          }
+        ]
       }
     },
     "securitySchemes": {
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Token from `/v1/auth/login`. Never put it in a URL."
+        "description": "Opaque account token from /v1/auth/register or /v1/auth/login. Send Authorization: Bearer <token>. Expires after 30 days; log in again after expiry/revocation. Not a PocketBase JWT. Never put it in a URL or log."
       }
     }
   }

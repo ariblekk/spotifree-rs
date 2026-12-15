@@ -155,6 +155,83 @@ const SEARCH_JSON = `{
   "playlists": []
 }`;
 
+const AUTH_CURL = `# Create an app account (independent of Spotify)
+curl --fail-with-body -X POST "${BASE}/v1/auth/register" \\
+  -H 'Content-Type: application/json' \\
+  -d '{"username":"alice","password":"a-long-unique-password","device_name":"Phone"}'
+
+# Existing account: login separately on each device
+curl --fail-with-body -X POST "${BASE}/v1/auth/login" \\
+  -H 'Content-Type: application/json' \\
+  -d '{"username":"alice","password":"a-long-unique-password","device_name":"PC"}'
+
+# Replace placeholder with token from register/login response
+TOKEN='PASTE_ACCOUNT_TOKEN_HERE'
+curl --fail-with-body "${BASE}/v1/me" -H "Authorization: Bearer $TOKEN"
+
+# Edit display name; login username stays unchanged
+curl --fail-with-body -X PATCH "${BASE}/v1/me" \\
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \\
+  -d '{"name":"Alice Edited"}'
+
+# Raw avatar bytes, not multipart/form-data
+curl --fail-with-body -X PUT "${BASE}/v1/me/avatar" \\
+  -H "Authorization: Bearer $TOKEN" --data-binary @avatar.png
+
+# Revoke this device session
+curl --fail-with-body -X POST "${BASE}/v1/auth/logout" \\
+  -H "Authorization: Bearer $TOKEN"`;
+
+const AUTH_RESPONSE = `{
+  "id": "exampleuserid01",
+  "username": "alice",
+  "name": "alice",
+  "avatar_url": null,
+  "avatar_seed": null,
+  "created_at": 1797340000,
+  "user": {
+    "id": "exampleuserid01",
+    "username": "alice",
+    "name": "alice",
+    "avatar_url": null,
+    "avatar_seed": null,
+    "created_at": 1797340000
+  },
+  "token": "<opaque-account-token>",
+  "token_type": "Bearer",
+  "device_id": "exampledevice01",
+  "expires_at": 1799932000
+}`;
+
+const AUTH_JS = `const BASE = "${BASE}";
+// Keep token in memory; this example requires login again after reload.
+let token = "";
+async function account(path, method = "GET", body) {
+  const response = await fetch(BASE + path, {
+    method,
+    cache: "no-store",
+    headers: {
+      ...(token ? { Authorization: \`Bearer \${token}\` } : {}),
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    if (response.status === 401) token = ""; // Show login, do not retry forever.
+    throw new Error(data.error ?? \`HTTP \${response.status}\`);
+  }
+  return data;
+}
+const session = await account("/v1/auth/login", "POST", {
+  username: "alice", password: "a-long-unique-password", device_name: "Web",
+});
+token = session.token;
+console.log(await account("/v1/me"));
+await account("/v1/me", "PATCH", { name: "Alice Edited" });
+await account("/v1/auth/logout", "POST");
+token = "";`;
+
 const ERROR_BODY = '{"error":"…"}';
 
 const SECTION_TITLE =
@@ -265,10 +342,185 @@ export default function DocsPage() {
         . Public catalogue endpoints need no application API key or login and
         use a shared anonymous Spotify session. Accounts, saved tracks,
         playlists, history, avatars and playback state use this backend through
-        <code>/v1/auth/*</code> and <code>/v1/me/*</code>. PocketBase stays private.
+        <code>/v1/auth/*</code> and <code>/v1/me/*</code>. PocketBase stays
+        private.
       </p>
 
-      <Section title="Endpoints" first>
+      <nav
+        aria-label="Documentation sections"
+        className="mb-8 flex flex-wrap gap-4 text-sm"
+      >
+        <a
+          href="#authentication"
+          className="text-primary underline underline-offset-4"
+        >
+          Account authentication
+        </a>
+        <a
+          href="/openapi.json"
+          className="text-primary underline underline-offset-4"
+        >
+          OpenAPI reference
+        </a>
+      </nav>
+
+      <section
+        id="authentication"
+        aria-label="Account authentication"
+        className="scroll-mt-8"
+      >
+        <Section title="Account authentication" first lead="">
+          <Note title="Public catalogue and private accounts">
+            Public catalogue routes need no login. App accounts are independent
+            of Spotify and use a bearer token for <code>/v1/me/*</code>. All
+            client requests go through this backend; storage credentials must
+            never appear in client code.
+          </Note>
+          <Endpoint method="POST" path="/v1/auth/register">
+            <p>
+              Create an independent app account and start a device session. Send
+              JSON with
+              <code> username</code>, <code>password</code> and{" "}
+              <code>device_name</code>; optional <code>name</code> sets the
+              display name (defaults to username). Returns <code>200</code> with
+              profile, token and device fields shown below; an existing username
+              returns <code>409</code>.
+            </p>
+          </Endpoint>
+          <Endpoint method="POST" path="/v1/auth/login">
+            <p>
+              Send the same JSON fields to start another device session.
+              Username lookup is case-insensitive. Wrong password and unknown
+              username both return
+              <code> 401</code>. Each successful login creates its own token and
+              device ID.
+            </p>
+          </Endpoint>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <Th>Field</Th>
+                <Th>Rules</Th>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow>
+                <TdMono>username</TdMono>
+                <Td>
+                  3–32 ASCII letters, digits or underscores on registration;
+                  case-insensitive and unique.
+                </Td>
+              </TableRow>
+              <TableRow>
+                <TdMono>password</TdMono>
+                <Td>
+                  8–128 UTF-8 bytes, no null characters. Use a long, unique
+                  password.
+                </Td>
+              </TableRow>
+              <TableRow>
+                <TdMono>device_name</TdMono>
+                <Td>
+                  Nonblank label up to 80 UTF-8 bytes, e.g. Phone or PC. Send a
+                  label for each device; omission defaults to Web.
+                </Td>
+              </TableRow>
+              <TableRow>
+                <TdMono>name</TdMono>
+                <Td>
+                  Optional on registration. Nonblank display name up to 100
+                  UTF-8 bytes, no control characters; surrounding whitespace
+                  trimmed.
+                </Td>
+              </TableRow>
+            </TableBody>
+          </Table>
+          <h3 className="mt-6 font-bold">Register/login response</h3>
+          <Code>{AUTH_RESPONSE}</Code>
+          <p className="mb-4">
+            Use <code>token</code> as an opaque secret, not a PocketBase JWT.
+            Send <code>Authorization: Bearer &lt;token&gt;</code> on all account
+            requests, including logout. Tokens expire 30 days after login;{" "}
+            <code>expires_at</code>
+            and profile timestamps are Unix seconds. Maximum 20 active sessions
+            per account. There is no refresh-token endpoint: log in again after
+            expiry or revocation. Old PocketBase JWTs are not accepted by this
+            gateway.
+          </p>
+          <Tabs defaultValue="curl">
+            <TabsList>
+              <TabsTrigger value="curl">curl (POSIX shell)</TabsTrigger>
+              <TabsTrigger value="javascript">JavaScript</TabsTrigger>
+            </TabsList>
+            <TabsContent value="curl">
+              <Code>{AUTH_CURL}</Code>
+            </TabsContent>
+            <TabsContent value="javascript">
+              <Code>{AUTH_JS}</Code>
+            </TabsContent>
+          </Tabs>
+          <Endpoint path="/v1/me">
+            Returns the profile directly: <code>id</code>, <code>username</code>
+            ,<code> name</code>, <code>avatar_url</code>,{" "}
+            <code>avatar_seed</code>,<code> created_at</code>. No token or
+            nested <code>user</code> field.
+          </Endpoint>
+          <Endpoint method="PATCH" path="/v1/me">
+            Send any subset of <code>name</code>, <code>avatar_url</code> (HTTPS
+            URL or null) and <code>avatar_seed</code> (nonblank text up to 100
+            bytes or null). Returns the updated profile; never changes the login
+            username.
+          </Endpoint>
+          <Endpoint method="PUT" path="/v1/me/avatar">
+            Send raw PNG, JPEG or WebP bytes up to 2 MiB, not JSON or multipart.
+            POST is also accepted. Returns the updated profile with
+            <code> avatar_url: "/v1/me/avatar"</code>. Fetch that relative URL
+            from the backend with the same bearer header and display its blob;
+            an unauthenticated image tag cannot send that header. GET returns
+            image bytes; DELETE clears the avatar and returns the updated
+            profile.
+          </Endpoint>
+          <Endpoint method="PATCH" path="/v1/me/password">
+            Send{" "}
+            <code>
+              {
+                '{"current_password":"…","new_password":"…","revoke_other_sessions":true}'
+              }
+            </code>
+            . Verifies the current password, returns{" "}
+            <code>{'{"ok":true}'}</code>, and revokes other device sessions by
+            default; the calling session remains valid.
+          </Endpoint>
+          <Endpoint method="POST" path="/v1/auth/logout">
+            No body required. Revokes only the calling device session and
+            returns
+            <code> {'{"ok":true}'}</code>. If it owned playback, pauses playback
+            and clears ownership. Discard the token after success. To revoke
+            another device, use{" "}
+            <code>DELETE /v1/me/devices/&#123;id&#125;</code>.
+          </Endpoint>
+          <Note title="Token handling and errors">
+            Use HTTPS in production. Never put tokens in URLs, logs or public
+            bundles; never cache account responses. Browser example keeps the
+            token in memory; native clients should use OS secure storage. On
+            account <code>401</code>, clear the invalid token and request login
+            instead of retrying forever.
+            <code> 429</code> means wait for <code>Retry-After</code> (60
+            seconds for authentication limits). Login allows 10 attempts per
+            normalized username per minute; authentication operations share 30
+            attempts per IP per minute. Cross-origin web clients must use an
+            origin allowed by <code>ALLOWED_ORIGIN</code>; CORS permission is
+            not authentication. See{" "}
+            <a href="/openapi.json" className="underline">
+              OpenAPI
+            </a>{" "}
+            for library, playlists, history, device, account deletion and remote
+            player contracts.
+          </Note>
+        </Section>
+      </section>
+
+      <Section title="Public catalogue endpoints">
         <Endpoint path="/v1/search?q=lofi&limit=20">
           Plain search results as typed JSON.
           <Table>
@@ -366,13 +618,17 @@ export default function DocsPage() {
         </Endpoint>
 
         <Endpoint path="/v1/track/{id}/lyrics">
-          Admin-uploaded PocketBase lyrics take priority; lrc.red by ISRC and LRCLIB
-          remain fallbacks (provider results cached internally for 6 hours).
-          Responses are not cached by browsers or shared proxies:
- <code>{"{ isrc, lyrics }"}</code>, where{" "}
-          <code>lyrics.kind</code> is <code>plain</code>, <code>synced</code> or{" "}
-          <code>instrumental</code>. A miss is <code>lyrics: null</code>, never an
-          error.
+          Published lyrics take priority. Otherwise BiniLyrics, lrc.red,
+          BetterLyrics and LyricsPlus run in parallel, in that priority order:
+          prefer word-sync, then line-sync. LRCLIB is the final fallback.
+          Provider results without synced timestamps are discarded; if none match,
+          <code>lyrics</code> is <code>null</code>. Published lyrics stay unchanged.
+          Word timings are preserved as enhanced LRC in <code>synced</code>;
+          provider results are cached internally for 6 hours. Responses
+          are not cached by browsers or shared proxies:
+          <code>{"{ isrc, lyrics }"}</code>, where <code>lyrics.kind</code> is{" "}
+          <code>plain</code>, <code>synced</code> or <code>instrumental</code>.
+          A miss is <code>lyrics: null</code>, never an error.
         </Endpoint>
 
         <Endpoint path="/healthz">
@@ -544,7 +800,8 @@ export default function DocsPage() {
               <TdMono>401</TdMono>
               <TdMono>{ERROR_BODY}</TdMono>
               <Td>
-                Missing, invalid, revoked, or expired local bearer session
+                Missing, invalid, revoked or expired account bearer token. Log
+                in again; see account authentication above.
               </Td>
             </TableRow>
             <TableRow>
@@ -575,8 +832,8 @@ export default function DocsPage() {
               <TdMono>429</TdMono>
               <TdMono>{ERROR_BODY}</TdMono>
               <Td>
-                Per-IP/per-username auth budget or bounded storage work exhausted;
-                wait before retrying
+                Per-IP/per-username auth budget or bounded storage work
+                exhausted; wait before retrying
               </Td>
             </TableRow>
             <TableRow>
@@ -587,7 +844,11 @@ export default function DocsPage() {
             <TableRow>
               <TdMono>502</TdMono>
               <TdMono>{ERROR_BODY}</TdMono>
-              <Td>Spotify upstream failed; details stay in the server log</Td>
+              <Td>
+                Spotify or account storage upstream failed; account gateway
+                errors may require PocketBase hooks/migration installation.
+                Details stay in the server log.
+              </Td>
             </TableRow>
           </TableBody>
         </Table>

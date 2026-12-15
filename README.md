@@ -154,7 +154,12 @@ automatically; Docker Compose loads the root `.env` and passes these variables.
 Search and select a Spotifree track, then upload UTF-8 `.lrc` (timestamped) or `.txt`
 files up to 256 KiB. The dashboard supports preview/edit, replace confirmation, listing
 (first 1000), and deletion. Uploads take priority at `GET /v1/track/{id}/lyrics`, returning
-`source: "blexsy"`; absent uploads fall back to lrc.red/LRCLIB. Lyrics responses use
+`source: "blexsy"`; absent uploads query BiniLyrics, lrc.red, BetterLyrics and
+LyricsPlus concurrently (word-sync first, then line-sync, ties in that order),
+with LRCLIB as the final fallback. Unsynced provider results are discarded;
+no synced match returns `lyrics: null`. Published lyrics stay unchanged.
+Word timings use enhanced LRC in `synced`.
+Lyrics responses use
 `private, no-store`. Remove Cloudflare cache overrides for lyrics and purge old responses.
 
 Apply the `lyrics` collection to the separately deployed PocketBase first (see
