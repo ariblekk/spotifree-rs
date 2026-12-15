@@ -16,6 +16,8 @@
 
 #[path = "admin.rs"]
 mod admin;
+#[path = "account_bridge.rs"]
+mod account_bridge;
 #[path = "lyrics_storage.rs"]
 mod lyrics_storage;
 #[path = "traffic.rs"]
@@ -442,8 +444,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let csp = hashes.policy()?;
     // Middleware only needs the origin list, not the whole app state.
     let cors = Cors::from(&state.config);
-    let app = Router::new()
-        .merge(admin::router(local_lyrics))
+    let mut app = Router::new()
         .route("/v1/search", get(search))
         .route("/v1/search/suggest", get(search_suggest))
         .route("/v1/charts", get(charts))
@@ -522,6 +523,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Outermost: compresses JSON and static assets when the client asks.
         .layer(CompressionLayer::new())
         .with_state(state.clone());
+    // Merge stateless routers after state is applied.
+    app = app.merge(admin::router(local_lyrics));
+    if let Some(account_store) = account_bridge::from_env() {
+        app = app.merge(account_bridge::router(account_store));
+        println!("account bridge: enabled (PocketBase proxy)");
+    } else {
+        println!("account bridge: disabled (POCKETBASE_URL not set)");
+    }
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("spotifree-rs listening on http://{addr}");
@@ -1678,8 +1687,13 @@ fn cache_control(path: &str) -> &'static str {
         || path.starts_with("/v1/playlist/")
     {
         "public, max-age=300, stale-while-revalidate=120"
-    } else if path.starts_with("/v1/") || path.starts_with("/api/") {
-        // Unknown API path: never let a shared cache keep a bad answer.
+    } else if path.starts_with("/v1/auth/")
+        || path == "/v1/me"
+        || path.starts_with("/v1/me/")
+        || path.starts_with("/v1/")
+        || path.starts_with("/api/")
+    {
+        // Account endpoints and unknown API paths must never be cached.
         "no-store"
     } else {
         // SPA shell: revalidate so a new deployment is visible immediately.
@@ -1767,6 +1781,7 @@ fn reject_unknown_api(path: &str) -> Option<Response> {
             || rest == "donate/qris"
             || rest.starts_with("donate/qris/")
             || rest == "donate/webhook"
+            || account_bridge::known_path(path)
             || [
                 "track/",
                 "album/",

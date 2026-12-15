@@ -36,6 +36,21 @@ fn setting(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Trusted proxy IPs for X-Forwarded-For parsing (same convention as old accounts).
+pub(super) fn trusted_proxies() -> Vec<std::net::IpAddr> {
+    std::env::var("TRUSTED_PROXIES")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .filter_map(|v| v.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn fetch() -> Option<Bytes> {
     let token = setting("CLOUDFLARE_API_TOKEN")?;
     let zone = setting("CLOUDFLARE_ZONE_ID")?;
