@@ -7,8 +7,6 @@ description = "Unofficial Spotify Web Player client without the official API"
 license = "MIT"
 
 [dependencies]
-argon2 = "0.6.0"
-async-stream = "0.3.6"
 axum = "0.8"
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
@@ -23,9 +21,9 @@ reqwest = { version = "0.12", default-features = false, features = [
     "gzip",
     "http2",
     "json",
+    "multipart",
     "rustls-tls",
 ] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
@@ -46,6 +44,9 @@ tower-http = { version = "0.6", features = [
     "compression-gzip",
     "fs",
 ] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 lto = "thin"

@@ -13,6 +13,10 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-fund --no-audit
 
 COPY web/ ./
+# PocketBase origin baked into the bundle; the UI calls it from the browser.
+# Leave empty for a UI that talks to a same-host `/api` PocketBase proxy.
+ARG PUBLIC_POCKETBASE_URL=""
+ENV PUBLIC_POCKETBASE_URL=${PUBLIC_POCKETBASE_URL}
 RUN npm run build
 
 FROM rust:1-alpine AS build
@@ -34,15 +38,12 @@ RUN touch src/lib.rs src/bin/serve.rs && cargo build --release --bin serve
 FROM alpine:3.20
 
 RUN apk add --no-cache ca-certificates && \
-    adduser -D -H -u 10001 app && \
-    mkdir -p /data && chown app:app /data
-
+    adduser -D -H -u 10001 app
 COPY --from=build /app/target/release/serve /usr/local/bin/serve
 COPY --from=web /web/dist /app/web/dist
 
 USER app
 ENV PORT=8080
-ENV DATABASE_PATH=/data/spotifree.db
 ENV FRONTEND_DIR=/app/web/dist
 EXPOSE 8080
 

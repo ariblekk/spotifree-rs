@@ -7,8 +7,7 @@
     "dev": "astro dev",
     "build": "astro check && astro build",
     "preview": "astro preview",
-    "typecheck": "astro check",
-    "test": "node scripts/account-check.mjs"
+    "typecheck": "astro check"
   },
   "dependencies": {
     "@canvas-fonts/helvetica": "^1.0.4",
@@ -18,6 +17,7 @@
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "lucide-react": "^1.73.0",
+    "pocketbase": "^0.29.0",
     "qrcode.react": "^4.2.0",
     "radix-ui": "^1.8.1",
     "react": "^19.0.0",

@@ -11,12 +11,22 @@ import { fileURLToPath } from "node:url";
 ///   BACKEND_ORIGIN=http://192.168.1.20:8080 npm run dev
 const backend = process.env.BACKEND_ORIGIN ?? "http://127.0.0.1:8080";
 
-const rest = ["/v1", "/healthz", "/stats/requests"];
+const rest = ["/v1", "/healthz", "/stats/requests", "/admin/api"];
 
 export default defineConfig({
   integrations: [react(), { name: "rust-csp", hooks: { "astro:build:done": writeCspHashes } }],
   vite: {
-    plugins: [tailwindcss()],
+    plugins: [tailwindcss(), {
+      name: "admin-page-routes",
+      configureServer(server) {
+        server.middlewares.use((request, _response, next) => {
+          if (/^\/admin\/(?:library|editor|distribute(?:\/[a-zA-Z0-9]{1,128}(?:\/edit)?)?)\/?(?:\?|$)/.test(request.url ?? "")) {
+            request.url = `/admin${new URL(request.url, "http://localhost").search}`;
+          }
+          next();
+        });
+      },
+    }],
     resolve: {
       alias: {
         "@": fileURLToPath(new URL("./src", import.meta.url)),

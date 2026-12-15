@@ -47,6 +47,32 @@ pub struct Lyrics {
 }
 
 impl Lyrics {
+    /// Parse an administrator-uploaded UTF-8 text/LRC document.
+    pub fn from_local(text: &str, synced: bool) -> Result<Self, &'static str> {
+        if text.is_empty() || text.len() > 256 * 1024 || text.contains('\0') {
+            return Err("lyrics must be nonempty UTF-8 text up to 256 KiB");
+        }
+        let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+        if synced && !has_timestamp(&text) {
+            return Err("LRC file must contain timestamps such as [00:12.34]");
+        }
+        let plain = if synced {
+            to_plain(&text)
+        } else {
+            text.trim().to_string()
+        };
+        if plain.is_empty() {
+            return Err("lyrics contain no text");
+        }
+        Ok(Self {
+            kind: if synced { "synced" } else { "plain" }.into(),
+            source: "upload".into(),
+            instrumental: false,
+            plain: Some(plain),
+            synced: synced.then_some(text),
+        })
+    }
+
     /// True when there is nothing to render.
     pub fn is_empty(&self) -> bool {
         self.instrumental || (self.plain.is_none() && self.synced.is_none())

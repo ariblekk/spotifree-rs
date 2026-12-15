@@ -264,8 +264,8 @@ export async function cancelDonateQris(id: string): Promise<void> {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
 }
 
-/// `GET /v1/track/{id}/lyrics` — resolved and cached server-side (lrc.red by
-/// ISRC, then LRCLIB), so the browser never calls the lyric providers directly.
+/// `GET /v1/track/{id}/lyrics` — PocketBase uploads first, then lrc.red/LRCLIB.
+/// Browser never calls lyric storage/providers directly.
 export function fetchLyrics(id: string, signal?: AbortSignal): Promise<Extras> {
   return getJson<Extras>(
     `/v1/track/${encodeURIComponent(id)}/lyrics`,

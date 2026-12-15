@@ -9,6 +9,10 @@
 #   BIND_HOST       host address to publish on (default 127.0.0.1, behind a proxy)
 #   PUBLISHED_PORT  host port (default 8080)
 #   ALLOWED_ORIGIN  comma-separated allowed origins (unset = any origin)
+#
+# Accounts, playlists, history, playback state and avatars live in PocketBase
+# deployed separately, not managed by this compose. Point POCKETBASE_URL and
+# the frontend build-time PUBLIC_POCKETBASE_URL at its public origin.
 
 services:
   app:
@@ -19,11 +23,15 @@ services:
     stop_grace_period: 15s
     environment:
       PORT: 8080
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_COOKIE_SECURE: ${ADMIN_COOKIE_SECURE:-true}
+      POCKETBASE_URL: ${POCKETBASE_URL:-}
+      POCKETBASE_SUPERUSER_EMAIL: ${POCKETBASE_SUPERUSER_EMAIL:-}
+      POCKETBASE_SUPERUSER_PASSWORD: ${POCKETBASE_SUPERUSER_PASSWORD:-}
       CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
       CLOUDFLARE_ZONE_ID: ${CLOUDFLARE_ZONE_ID:-}
       CLOUDFLARE_ANALYTICS_HOST: ${CLOUDFLARE_ANALYTICS_HOST:-blexsy.blek.my.id}
-      DATABASE_PATH: /data/spotifree.db
-      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
       BIND: 0.0.0.0
       # Empty = allow any origin (origin check bypassed). Set a comma-separated
       # list like https://app.example.com to restrict cross-site callers.
@@ -36,14 +44,6 @@ services:
       QRIS_BASE_URL: ${QRIS_BASE_URL:-https://qris.blek.my.id}
       QRIS_CLIENT_ID: ${QRIS_CLIENT_ID:-}
       QRIS_API_KEY: ${QRIS_API_KEY:-}
-      S3_ENDPOINT: ${S3_ENDPOINT:-}
-      S3_BUCKET: ${S3_BUCKET:-}
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:-}
-      S3_PUBLIC_URL: ${S3_PUBLIC_URL:-}
-      S3_REGION: ${S3_REGION:-us-east-1}
-      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
-      CLOUDFLARE_ZONE_ID: ${CLOUDFLARE_ZONE_ID:-}
     # Loopback by default; set BIND_HOST=0.0.0.0 to expose directly. Behind a
     # Cloudflare Tunnel drop this block and rely on `expose`.
     ports:
@@ -58,8 +58,7 @@ services:
       - dokploy-network
 
     # Hardening: no writes to the image, no extra caps, no privilege escalation.
-    volumes:
-      - spotifree-data:/data
+    # Persistent files live in the separate PocketBase deployment.
     read_only: true
     tmpfs:
       - /tmp:size=16m
@@ -85,9 +84,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  spotifree-data:
 
 networks:
   dokploy-network:

@@ -104,8 +104,6 @@ all-in-one image and the Astro dev proxy both need.
 | `GET /v1/browse`                                                | browse / explore categories list (`id`, `title`, `color`, `image_url`)                                                                                     |
 | `GET /v1/genre/{id}`                                            | curated genre page with sections (`playlists`, `releases`, subgenres)                                                                                      |
 | `GET /v1/charts/{id\|global}?top=<daily\|alltime>`              | 50 ranked rows + `trending` / `popular_albums` / `popular_artists`                                                                                         |
-| `/v1/auth/*`, `/v1/me*`                                         | Local account, playlist, favorite track/artist, saved album, history and playback-state storage; [API contract](docs/accounts.md), no Spotify token needed |
-| `GET /v1/me/export`                                             | the whole account as one JSON document (profile, playlists, history, saved items, devices, playback), secrets excluded                                     |
 | `GET /v1/donate`                                                | `{ qris, amounts, max }` — whether QRIS is configured, plus presets                                                                                        |
 | `POST /v1/donate/qris` `{"amount":25000}`                       | dynamic QRIS bill: `qris_id`, final `amount` including unique code, `qris_code`, `expires_at`                                                              |
 | `GET /v1/donate/qris/{id}`                                      | `{ paid, status }` for polling a bill                                                                                                                      |
@@ -124,32 +122,70 @@ Detail endpoints return Spotify's object as-is. Failed upstream calls answer
 
 Catalogue endpoints are public: no application API key or login required.
 Protect public deployments at the edge (Cloudflare rate limiting / WAF) or on a
-private network. Local Spotifree accounts use SQLite independently of Spotify;
-see [accounts, playlists, history, and device state API](docs/accounts.md).
-The search UI supports local registration, login, logout, and paginated favorite
-tracks (save from search results, remove from the favorites list). Tokens stay in
-memory only: reloading or leaving the page requires login again. Playlists and
-playback/device synchronization are not yet wired to the UI.
+private network. Accounts, saved tracks/albums/artists, playlists, history,
+playback/device state and avatars live in **PocketBase**, which the browser talks
+to directly; the Rust binary serves the catalogue, donations and local lyrics/admin. Schema
+lives in `pocketbase/pb_migrations/`. The search UI supports registration, login,
+logout, and paginated favorite tracks through the PocketBase SDK; the session is
+kept in a cookie so reloads stay signed in.
 
-| Variable            | Default               | Effect                                                                                                                                                                                    |
-| ------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ALLOWED_ORIGIN`    | unset = any           | Comma-separated UI origins allowed to call the API cross-site (also enables CORS + preflight)                                                                                             |
-| `BIND`              | `0.0.0.0`             | Listen address; use `127.0.0.1` for local-only                                                                                                                                            |
-| `DATABASE_PATH`     | `data/spotifree.db`   | Local account SQLite file; Docker uses `/data/spotifree.db` on a persistent volume                                                                                                        |
-| `TRUSTED_PROXY_IPS` | unset = none          | Exact comma-separated reverse proxy IPs allowed to supply `X-Forwarded-For` for auth limits (30/IP/minute, login also 10/username/minute); [proxy setup](docs/accounts.md#authentication) |
-| `FRONTEND_DIR`      | `web/dist`            | Directory holding the built frontend (unused when it is not present)                                                                                                                      |
-| `QRIS_BASE_URL`     | unset                 | Payment gateway base URL, e.g. `https://qris.blek.my.id`                                                                                                                                  |
-| `QRIS_CLIENT_ID`    | unset                 | Gateway Merchant ID (`MCH-...`); required together with `QRIS_API_KEY`                                                                                                                    |
-| `QRIS_API_KEY`      | unset                 | Gateway secret (`sk_live_...`). Used server-side for direct API auth and webhook HMAC; never reaches the browser                                                                          |
-| `S3_ENDPOINT`       | unset                 | Self-hosted S3-compatible endpoint (e.g. `http://s3:9000` or `https://s3.example.com`) for `/v1/me/avatar` uploads                                                                       |
-| `S3_BUCKET`         | unset                 | S3 bucket name for avatars (bucket should allow public read for `avatars/*`)                                                                                                             |
-| `S3_ACCESS_KEY`     | unset                 | S3 access key (required with `S3_ENDPOINT`, `S3_BUCKET`, `S3_SECRET_KEY`)                                                                                                                |
-| `S3_SECRET_KEY`     | unset                 | S3 secret key (server-side AWS SigV4 signing only)                                                                                                                                       |
-| `S3_PUBLIC_URL`     | `{endpoint}/{bucket}` | Public base URL returned in `avatar_url` (e.g. `https://cdn.example.com/spotifree-avatars`)                                                                                               |
-| `S3_REGION`         | `us-east-1`           | S3 region for SigV4 signing                                                                                                                                                              |
+| Variable             | Default             | Effect                                                                                                       |
+| -------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `ALLOWED_ORIGIN`     | unset = any         | Comma-separated UI origins allowed to call the API cross-site (also enables CORS + preflight)                  |
+| `BIND`               | `0.0.0.0`           | Listen address; use `127.0.0.1` for local-only                                                                |
+| `POCKETBASE_URL`     | unset               | PocketBase origin added to the CSP `connect-src`; set the same value as `PUBLIC_POCKETBASE_URL` for the UI    |
+| `FRONTEND_DIR`       | `web/dist`          | Directory holding the built frontend (unused when it is not present)                                          |
+| `QRIS_BASE_URL`      | unset               | Payment gateway base URL, e.g. `https://qris.blek.my.id`                                                       |
+| `QRIS_CLIENT_ID`     | unset               | Gateway Merchant ID (`MCH-...`); required together with `QRIS_API_KEY`                                         |
+| `QRIS_API_KEY`       | unset               | Gateway secret (`sk_live_...`). Used server-side for direct API auth and webhook HMAC; never reaches the browser |
 
 Every response gets `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy:
 no-referrer` and a restrictive CSP; upstream error bodies are never returned.
+
+## Lyrics dashboard (PocketBase storage)
+
+Open `/admin` on the frontend. Public pages still have no user login/register panel.
+Set `ADMIN_EMAIL` and a unique `ADMIN_PASSWORD` (16–256 bytes) in the backend environment;
+both blank disables admin login. These are separate from PocketBase superuser credentials.
+Never use a `PUBLIC_` prefix for secrets. Rust reads process environment, not `.env`
+automatically; Docker Compose loads the root `.env` and passes these variables.
+
+Search and select a Spotifree track, then upload UTF-8 `.lrc` (timestamped) or `.txt`
+files up to 256 KiB. The dashboard supports preview/edit, replace confirmation, listing
+(first 1000), and deletion. Uploads take priority at `GET /v1/track/{id}/lyrics`, returning
+`source: "blexsy"`; absent uploads fall back to lrc.red/LRCLIB. Lyrics responses use
+`private, no-store`. Remove Cloudflare cache overrides for lyrics and purge old responses.
+
+Apply the `lyrics` collection to the separately deployed PocketBase first (see
+[`pocketbase/README.md`](pocketbase/README.md)). Set `POCKETBASE_URL` in backend env;
+set `POCKETBASE_SUPERUSER_EMAIL` and `POCKETBASE_SUPERUSER_PASSWORD` for writes.
+These credentials stay in the backend, never in `web/.env` or the browser bundle.
+Use HTTPS for remote PocketBase. Public reads need no login; collection writes remain
+superuser-only. Authenticated admin failures return actionable `error` and `code` fields:
+missing configuration/credentials (503), upstream authentication/collection/access/connection
+failures (502), rejected upload (422), conflict (409), timeout (504), or unavailable/rate-limited
+PocketBase (503). Dashboard displays the message; backend logs the safe code/message.
+Passwords, tokens, upstream response bodies and connection URLs are not included. A configured but unavailable collection/file returns 500, not a silent
+provider fallback. With no `POCKETBASE_URL`, uploads are disabled and providers still work.
+
+Files use the collection's `file` field: PocketBase stores them in `pb_data/storage`
+by default, or its configured S3 bucket. Back up PocketBase data/storage, not the Rust
+container. No app lyrics volume is required. Existing `data/lyrics` or `lyrics-data`
+files are not migrated or deleted automatically: back them up and re-upload through
+`/admin` before removing old storage.
+
+Admin sessions use HttpOnly, SameSite=Strict cookies, CSRF tokens and an 8-hour expiry;
+restarting the backend or changing credentials invalidates sessions. Login is limited to
+10 attempts/minute globally per process; use edge rate limits as well. HTTPS is required
+with default `ADMIN_COOKIE_SECURE=true`. For local HTTP development only, set it to
+`false`, restart the backend, and access `/admin` through Astro's `/admin/api` proxy.
+If the frontend is hosted separately, route `/admin/api/*` to the backend on the frontend's
+origin (cookies are intentionally same-origin); do not point admin calls at `PUBLIC_API_BASE`.
+
+Lyrics are managed only through `/admin`; user accounts cannot upload or review lyrics.
+The contributor dashboard and submission endpoints are removed. Existing PocketBase
+accounts, playlists, published lyrics and any previously installed `lyric_submissions`
+records/files are left untouched; no collection deletion or rollback is required.
 
 ## Performance
 
@@ -176,33 +212,31 @@ For an existing deployment:
 2. Add the rules below. For eligible responses, respect origin Cache-Control;
    do not set an Edge TTL that ignores `private` or `no-store`. Keep query
    strings in the cache key so searches and pagination cannot share answers.
-3. Put the accounts/auth/payments bypass rule last. Check for broader rules
-   outside this table that could also match these endpoints.
+3. Put the payments bypass rule last. Check for broader rules outside this
+   table that could also match these endpoints.
 4. After changing the rules, use **Caching → Configuration → Purge Everything**
    if a blanket rule was previously active. This clears cached content across
    the zone and temporarily increases origin traffic.
-5. Request `/v1/me` without a token twice through the public hostname. Both
-   responses must be `401` with `Cache-Control: private, no-store`, no `Age`
-   header, and no `CF-Cache-Status: HIT`, `STALE`, `UPDATING`, or `REVALIDATED`.
-   Repeat for `/v1/auth/unknown` (expected `404`). A `DYNAMIC` or `BYPASS` cache
-   status is acceptable. If either response is cached, do not expose accounts
-   until the remaining cache rule or Worker is fixed.
+5. Request `/v1/donate` twice through the public hostname. Both responses must
+   carry `Cache-Control: no-store`, no `Age` header, and no `CF-Cache-Status:
+   HIT`, `STALE`, `UPDATING`, or `REVALIDATED`. A `DYNAMIC` or `BYPASS` cache
+   status is acceptable. PocketBase is served from its own hostname; keep private
+   responses out of the shared cache there too.
 
-| Rule                     | Expression                                                                                                                                                                                                                                                                                                                                                                                                                                           | Cache    | Edge TTL                |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------------------- |
-| Static assets            | `starts_with(http.request.uri.path, "/assets/")`                                                                                                                                                                                                                                                                                                                                                                                                     | Eligible | Respect origin (1 year) |
-| Public catalogue         | `http.request.method in {"GET" "HEAD"} and (http.request.uri.path in {"/v1/search" "/v1/search/suggest" "/v1/browse"} or starts_with(http.request.uri.path, "/v1/track/") or starts_with(http.request.uri.path, "/v1/album/") or starts_with(http.request.uri.path, "/v1/artist/") or starts_with(http.request.uri.path, "/v1/playlist/") or starts_with(http.request.uri.path, "/v1/genre/") or starts_with(http.request.uri.path, "/v1/charts/"))` | Eligible | Respect origin          |
-| Accounts, auth, payments | `http.request.uri.path in {"/v1/me" "/v1/auth" "/v1/donate"} or starts_with(http.request.uri.path, "/v1/me/") or starts_with(http.request.uri.path, "/v1/auth/") or starts_with(http.request.uri.path, "/v1/donate/")`                                                                                                                                                                                                                               | Bypass   | —                       |
-| Health                   | `http.request.uri.path in {"/healthz" "/readyz" "/livez"}`                                                                                                                                                                                                                                                                                                                                                                                           | Bypass   | —                       |
-| SPA shell                | `http.request.uri.path in {"/" "/detail" "/docs" "/donate"}`                                                                                                                                                                                                                                                                                                                                                                                         | Bypass   | —                       |
+| Rule             | Expression                                                                                                                                                                                                                                                                                                                                                                                                                                           | Cache    | Edge TTL                |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------------------- |
+| Static assets    | `starts_with(http.request.uri.path, "/assets/")`                                                                                                                                                                                                                                                                                                                                                                                                     | Eligible | Respect origin (1 year) |
+| Public catalogue | `http.request.method in {"GET" "HEAD"} and (http.request.uri.path in {"/v1/search" "/v1/search/suggest" "/v1/browse"} or starts_with(http.request.uri.path, "/v1/track/") or starts_with(http.request.uri.path, "/v1/album/") or starts_with(http.request.uri.path, "/v1/artist/") or starts_with(http.request.uri.path, "/v1/playlist/") or starts_with(http.request.uri.path, "/v1/genre/") or starts_with(http.request.uri.path, "/v1/charts/"))` | Eligible | Respect origin          |
+| Payments         | `http.request.uri.path in {"/v1/donate"} or starts_with(http.request.uri.path, "/v1/donate/")`                                                                                                                                                                                                                                                                                                                                                       | Bypass   | —                       |
+| Health           | `http.request.uri.path in {"/healthz" "/readyz" "/livez"}`                                                                                                                                                                                                                                                                                                                                                                                           | Bypass   | —                       |
+| SPA shell        | `http.request.uri.path in {"/" "/detail" "/docs" "/donate"}`                                                                                                                                                                                                                                                                                                                                                                                         | Bypass   | —                       |
 
 Only catalogue responses are public and keyed by full URL. Never add a blanket
 cache rule for `/v1/*` or override origin `private` / `no-store` directives.
-Account/auth responses (including errors) use `private, no-store`; payment
-responses use `no-store`. Remove old blanket rules and purge any previously
-cached private responses before exposing accounts. Also enable **Brotli**,
-**Tiered Cache**, and **Cache Deception Armor**, and keep the origin port behind
-a Tunnel or firewall rule.
+Payment responses use `no-store`. Remove old blanket rules and purge any
+previously cached private responses. Also enable **Brotli**, **Tiered Cache**,
+and **Cache Deception Armor**, and keep the origin port behind a Tunnel or
+firewall rule.
 
 ## Caveats
 

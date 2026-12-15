@@ -10,12 +10,14 @@
 //! Same-origin requests are always allowed when `ALLOWED_ORIGIN` is set. Leave it
 //! unset to accept any origin, which is what a native app or `curl` needs anyway.
 //!
-//! Catalogue endpoints are public. Local account endpoints use bearer sessions
-//! and SQLite; they never accept Spotify credentials or stream audio.
+//! Catalogue endpoints are public. Lyrics uploads use a private admin session;
+//! user accounts live in a separately deployed PocketBase.
 //! Use HTTPS and edge rate limits for public hosting.
 
-#[path = "accounts.rs"]
-mod accounts;
+#[path = "admin.rs"]
+mod admin;
+#[path = "lyrics_storage.rs"]
+mod lyrics_storage;
 #[path = "traffic.rs"]
 mod traffic;
 
@@ -327,6 +329,7 @@ struct App {
     session: Session,
     /// Lyrics come from public providers, not Spotify; one client for the pool.
     lyrics: Provider,
+    local_lyrics: Arc<admin::Store>,
     cache: Cache,
     config: Config,
     /// Bills the gateway already settled (`qris_id` → transaction id), so the
@@ -389,6 +392,7 @@ struct ChartParams {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env();
+    let local_lyrics = Arc::new(admin::Store::from_env()?);
 
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port: u16 = std::env::var("PORT")
@@ -397,18 +401,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(8080);
     let addr = format!("{bind}:{port}");
 
-    let database = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "data/spotifree.db".into());
-    if let Some(parent) = std::path::Path::new(&database)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let accounts = Arc::new(accounts::Store::open(&database)?);
     let session = Session::new().await?;
     let state = Arc::new(App {
         session,
         lyrics: Provider::new(),
+        local_lyrics: local_lyrics.clone(),
         cache: Cache::default(),
         config,
         paid: Mutex::new(HashMap::new()),
@@ -446,7 +443,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Middleware only needs the origin list, not the whole app state.
     let cors = Cors::from(&state.config);
     let app = Router::new()
-        .merge(accounts::router(accounts))
+        .merge(admin::router(local_lyrics))
         .route("/v1/search", get(search))
         .route("/v1/search/suggest", get(search_suggest))
         .route("/v1/charts", get(charts))
@@ -487,6 +484,26 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api.html", get(legacy_page))
         .route("/docs.html", get(legacy_page))
         .route("/donate.html", get(legacy_page))
+        .route_service(
+            "/admin/distribute",
+            ServeFile::new(format!("{dist}/admin/index.html")),
+        )
+        .route_service(
+            "/admin/distribute/{id}",
+            ServeFile::new(format!("{dist}/admin/index.html")),
+        )
+        .route_service(
+            "/admin/distribute/{id}/edit",
+            ServeFile::new(format!("{dist}/admin/index.html")),
+        )
+        .route_service(
+            "/admin/library",
+            ServeFile::new(format!("{dist}/admin/index.html")),
+        )
+        .route_service(
+            "/admin/editor",
+            ServeFile::new(format!("{dist}/admin/index.html")),
+        )
         .nest_service("/assets", ServeDir::new(format!("{dist}/assets")))
         // Client-side routes (`/`, `/api`, `/donate`, `/detail`) all render from
         // the same SPA entry point.
@@ -720,6 +737,18 @@ async fn track_credits(State(state): State<Arc<App>>, Path(id): Path<String>) ->
 async fn track_lyrics(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     if !valid_id(&id) {
         return deny(StatusCode::BAD_REQUEST, "invalid track id");
+    }
+
+    match state.local_lyrics.lyrics(&id).await {
+        Ok(Some(lyrics)) => return Json(lyrics).into_response(),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("PocketBase lyrics read failed: {error}");
+            return deny(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lyrics storage unavailable",
+            );
+        }
     }
 
     let key = format!("lyrics:{id}");
@@ -1616,12 +1645,18 @@ fn deny(status: StatusCode, message: &str) -> Response {
 /// public catalogue data, so they are safe to cache; the TTLs mirror the
 /// in-process cache in `App`.
 fn cache_control(path: &str) -> &'static str {
-    if path.starts_with("/assets/") || path == "/favicon.svg" {
+    if path == "/dashboard"
+        || path.starts_with("/contribute/api/")
+        || path == "/admin"
+        || path.starts_with("/admin/")
+        || path.ends_with("/lyrics")
+    {
+        // Local lyrics can change immediately; never serve stale uploads from an edge cache.
+        "private, no-store"
+    } else if path.starts_with("/assets/") || path == "/favicon.svg" {
         "public, max-age=31536000, immutable"
     } else if path == "/healthz" {
         "no-store"
-    } else if path == "/v1/me" || path.starts_with("/v1/me/") || path.starts_with("/v1/auth/") {
-        "private, no-store"
     } else if path == "/v1/donate" || path.starts_with("/v1/donate/") {
         // Payment answers are per-visitor and short-lived: never cache them.
         "no-store"
@@ -1661,9 +1696,16 @@ struct CspHashes {
 impl CspHashes {
     fn policy(&self) -> Result<HeaderValue, Box<dyn std::error::Error>> {
         use base64::{Engine, engine::general_purpose::STANDARD};
+        let pocketbase = std::env::var("POCKETBASE_URL")
+            .ok()
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty())
+            .map(|value| format!(" {value}"))
+            .unwrap_or_default();
         let mut policy = String::from(
-            "default-src 'self'; img-src 'self' https: data:; font-src 'self'; frame-src https://www.youtube-nocookie.com; connect-src 'self'; base-uri 'none'; form-action 'self'",
+            "default-src 'self'; img-src 'self' https: data:; font-src 'self'; frame-src https://www.youtube-nocookie.com; base-uri 'none'; form-action 'self'",
         );
+        policy.push_str(&format!("; connect-src 'self'{pocketbase}"));
         for (name, hashes) in [("script", &self.script), ("style", &self.style)] {
             policy.push_str(&format!("; {name}-src 'self'"));
             for hash in hashes {
@@ -1708,9 +1750,16 @@ async fn add_security_headers(
 
 /// `/v1/...` that no route matches must be a JSON 404, not the SPA shell.
 fn reject_unknown_api(path: &str) -> Option<Response> {
+    // Retired contributor routes must not fall through to stale files or the SPA shell.
+    if path == "/dashboard"
+        || path.starts_with("/dashboard/")
+        || path == "/contribute"
+        || path.starts_with("/contribute/")
+    {
+        return Some(deny(StatusCode::NOT_FOUND, "not found"));
+    }
     if let Some(rest) = path.strip_prefix("/v1/") {
-        let known = accounts::known_path(path)
-            || rest == "search"
+        let known = rest == "search"
             || rest == "search/suggest"
             || rest == "charts"
             || rest == "browse"
@@ -1873,43 +1922,6 @@ mod tests {
         assert!(reject_unknown_api("/v1/donate/qris/123_abc/cancel").is_none());
         assert!(reject_unknown_api("/v1/donate/webhook").is_none());
         assert!(reject_unknown_api("/v1/donate/other").is_some());
-        for path in [
-            "/v1/auth/register",
-            "/v1/auth/login",
-            "/v1/auth/logout",
-            "/v1/me",
-            "/v1/me/playlists",
-            "/v1/me/playlists/abc/tracks",
-            "/v1/me/history",
-            "/v1/me/devices",
-            "/v1/me/player",
-            "/v1/me/player/device",
-        ] {
-            assert!(reject_unknown_api(path).is_none(), "{path}");
-            assert_eq!(cache_control(path), "private, no-store");
-        }
-        for path in [
-            "/v1/me/password",
-            "/v1/me/avatar",
-            "/v1/me/tracks",
-            "/v1/me/albums",
-            "/v1/me/artists",
-            "/v1/me/stats",
-            "/v1/me/events",
-            "/v1/me/devices/abc",
-            "/v1/me/player/commands",
-            "/v1/me/player/commands/abc",
-            "/v1/me/playlists/abc/tracks/reorder",
-        ] {
-            assert!(reject_unknown_api(path).is_none(), "{path}");
-            assert_eq!(cache_control(path), "private, no-store");
-        }
-        assert!(reject_unknown_api("/v1/me/following").is_some());
-        assert!(reject_unknown_api("/v1/me/player/recently-played").is_some());
-        assert!(reject_unknown_api("/v1/me/top").is_some());
-        assert!(reject_unknown_api("/v1/me/top/tracks").is_some());
-        assert!(reject_unknown_api("/v1/me/top/artists").is_some());
-        assert!(reject_unknown_api("/v1/me/other").is_some());
         assert!(reject_unknown_api("/v1/track/abc/credits").is_none());
         assert!(reject_unknown_api("/v1/track/abc/lyrics").is_none());
         assert!(reject_unknown_api("/v1/track/abc/recommendations").is_none());
