@@ -89,6 +89,13 @@ get CORS headers (with `Vary: Origin`) and `OPTIONS` preflights are answered.
 With `PUBLIC_API_BASE` unset the UI calls relative URLs, which is what the
 all-in-one image and the Astro dev proxy both need.
 
+For Vercel, set **Root Directory** to `web`. Its `vercel.json` proxies
+`/admin/api/*` to `https://blexsy.blek.my.id` so private session cookies stay
+same-origin. Change that destination for another Rust deployment. Redeploy after
+changing rewrites; `PUBLIC_API_BASE` and `BACKEND_ORIGIN` do not configure this
+production proxy. A session check should return JSON `401` before login, not
+Vercel HTML `404`. Never place backend credentials in Vercel's public variables.
+
 | Endpoint                                                        | Returns                                                                                                                                                    |
 | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /v1/search?q=<term>&limit=<1-100>&offset=<n>&type=<kinds>` | `SearchResults` JSON                                                                                                                                       |

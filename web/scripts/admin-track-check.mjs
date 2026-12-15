@@ -3,6 +3,12 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
 
+const vercel = JSON.parse(readFileSync(new URL("../vercel.json", import.meta.url), "utf8"));
+assert.deepEqual(vercel.rewrites.find(rule => rule.source === "/admin/api/:path*"), {
+  source: "/admin/api/:path*",
+  destination: "https://blexsy.blek.my.id/admin/api/:path*",
+});
+
 const entry = { track_id: "abc123", filename: "song.lrc", text: "[00:01.00]Hello\n[00:02.00]World", draft: false };
 const track = { id: "abc123", name: "Song", artists: ["Artist"], album: "Album", duration_ms: 120000, image: null };
 const states = ["csrf", false, false, "", [entry], "", null, "", [], false, "", "", { view: "distribute", track: "", edit: false }, "", null, {}, 20];
