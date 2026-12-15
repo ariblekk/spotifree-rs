@@ -264,8 +264,8 @@ export default function DocsPage() {
         JSON over HTTP. Base URL <code className="text-foreground">{BASE}</code>
         . Public catalogue endpoints need no application API key or login and
         use a shared anonymous Spotify session. Accounts, saved tracks,
-        playlists, history and playback state live in PocketBase and are reached
-        from the browser, not through this API.
+        playlists, history, avatars and playback state use this backend through
+        <code>/v1/auth/*</code> and <code>/v1/me/*</code>. PocketBase stays private.
       </p>
 
       <Section title="Endpoints" first>

@@ -17,9 +17,39 @@ PocketBase runs separately from the Rust app. Requires PocketBase **0.40.6 or ne
 | `lyrics` | Public lyrics files, unique Spotify `track_id`; superuser-only uploads/writes |
 | `lyrics_drafts` | Private lyrics drafts, unique `track_id`; superuser-only reads/writes |
 
-All account record reads and realtime subscriptions are owner-scoped. User ownership cannot be reassigned. Deleting a user cascades to their records. Avatars require a PocketBase file token from an authorized user.
+Account collection REST rules and direct users auth are locked. Frontend calls Rust only;
+Rust authenticates to the private `/api/blexsy/v1/*` hook using backend superuser credentials.
+Hooks validate revocable per-device bearer sessions, ownership, inputs and playback revisions
+inside PocketBase transactions. Deleting a user cascades to account records. Protected avatar
+bytes pass through `/v1/me/avatar`, never a PocketBase URL/token in the browser.
 
-**Playback and command writes are deliberately superuser-only for now.** Collections/realtime do not implement atomic revision checks, handoff, command acknowledgements or per-device authentication. Add transactional server hooks before enabling client writes. Do not unlock these rules to simulate player synchronization.
+## Upgrade existing accounts to the backend gateway
+
+Back up PocketBase. Keep existing accounts/passwords/files; do not re-import the base schema.
+
+1. Copy **only** `pb_migrations/1765800000_account_gateway.js` to the deployment's migration directory if the base account schema was already imported manually. Do not copy/re-run `1765700000_spotifree.js` over populated users.
+2. Copy both `pb_hooks/account.pb.js` and `pb_hooks/account.js` into the deployment's hooks directory.
+3. Run `pocketbase migrate up` using the deployment's existing data/migration directories, then restart PocketBase with that hooks directory. Migration adds private `account_sessions`/`account_attempts` and optional profile fields; locks direct account REST/auth without deleting records. Fresh installs use all migrations.
+4. Set Rust `POCKETBASE_URL`, `POCKETBASE_SUPERUSER_EMAIL`, `POCKETBASE_SUPERUSER_PASSWORD`; rebuild/restart Rust and web. Remote PocketBase requires HTTPS. Keep PocketBase behind network access controls so only Rust/admin can reach it.
+
+Web no longer needs `PUBLIC_POCKETBASE_URL` or SDK. Existing users log in again; old PocketBase
+JWTs and deleted SQLite sessions are not gateway sessions. Account IDs/passwords in PocketBase
+remain unchanged. Former SQLite account data requires separate migration; nothing deletes it.
+
+Legacy account paths cover profile/name, raw avatar PUT/POST/DELETE, password PATCH/POST,
+account deletion, saved tracks/albums/artists, playlists/order, history/stats/export,
+devices and revision-based player selection/transport/remote/handoff. Retired command queue
+keeps `410 Gone`. `/v1/me/events` emits an authenticated `sync` snapshot and closes with
+`retry: 3000`; reconnect after that interval or poll player. No long-lived change stream/replay.
+Avatar checks use magic bytes and PocketBase MIME/size validation, not decode/re-encode.
+Clients manage gateway bearer tokens; account/profile UI is not mounted in this web app.
+Admin cookie/CSRF remains separate.
+
+Runnable end-to-end gateway check (disposable local server, never production):
+
+```sh
+python pocketbase/check_accounts.py /path/to/pocketbase
+```
 
 ## Apply to the separate PocketBase deployment
 
@@ -35,7 +65,7 @@ For a fresh setup, copy all files in `pb_migrations/` into the PocketBase deploy
 ./pocketbase migrate up --dir=/path/to/pb_data --migrationsDir=/path/to/pb_migrations
 ```
 
-Alternatively, PocketBase applies pending migrations at startup when automigrate is enabled. Account clients use user tokens; Rust needs backend-only superuser credentials for lyrics uploads/deletes. Repeated starts skip the applied migration. Automatic rollback is disabled to prevent accidental data deletion.
+Alternatively, PocketBase applies pending migrations at startup when automigrate is enabled. Also install `pb_hooks/`. Account clients use gateway bearer sessions; Rust needs backend-only superuser credentials for accounts and lyrics. Repeated starts skip the applied migration. Automatic rollback is disabled to prevent accidental data deletion.
 
 ### Dashboard import
 

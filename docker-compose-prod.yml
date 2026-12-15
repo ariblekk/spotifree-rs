@@ -11,8 +11,8 @@
 #   ALLOWED_ORIGIN  comma-separated allowed origins (unset = any origin)
 #
 # Accounts, playlists, history, playback state and avatars live in PocketBase
-# deployed separately, not managed by this compose. Point POCKETBASE_URL and
-# the frontend build-time PUBLIC_POCKETBASE_URL at its public origin.
+# deployed separately, not managed by this compose. Set backend POCKETBASE_URL
+# and superuser credentials. Browser only calls this Rust backend.
 
 services:
   app:

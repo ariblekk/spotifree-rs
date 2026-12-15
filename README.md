@@ -123,17 +123,18 @@ Detail endpoints return Spotify's object as-is. Failed upstream calls answer
 Catalogue endpoints are public: no application API key or login required.
 Protect public deployments at the edge (Cloudflare rate limiting / WAF) or on a
 private network. Accounts, saved tracks/albums/artists, playlists, history,
-playback/device state and avatars live in **PocketBase**, which the browser talks
-to directly; the Rust binary serves the catalogue, donations and local lyrics/admin. Schema
-lives in `pocketbase/pb_migrations/`. The search UI supports registration, login,
-logout, and paginated favorite tracks through the PocketBase SDK; the session is
-kept in a cookie so reloads stay signed in.
+playback/device state and avatars live in **PocketBase**, accessed only through the
+Rust backend. Frontend uses one API base, with no PocketBase SDK or public storage URL.
+Legacy `/v1/auth/*` and `/v1/me/*` paths remain available. Install account gateway
+hooks/migration as described in [pocketbase/README.md](pocketbase/README.md).
+Clients use gateway bearer sessions; existing accounts must log in again.
+Account/profile UI is not mounted in this web app; those endpoints remain available to clients.
 
 | Variable             | Default             | Effect                                                                                                       |
 | -------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `ALLOWED_ORIGIN`     | unset = any         | Comma-separated UI origins allowed to call the API cross-site (also enables CORS + preflight)                  |
 | `BIND`               | `0.0.0.0`           | Listen address; use `127.0.0.1` for local-only                                                                |
-| `POCKETBASE_URL`     | unset               | PocketBase origin added to the CSP `connect-src`; set the same value as `PUBLIC_POCKETBASE_URL` for the UI    |
+| `POCKETBASE_URL`     | unset               | Backend-only PocketBase URL; remote URLs require HTTPS    |
 | `FRONTEND_DIR`       | `web/dist`          | Directory holding the built frontend (unused when it is not present)                                          |
 | `QRIS_BASE_URL`      | unset               | Payment gateway base URL, e.g. `https://qris.blek.my.id`                                                       |
 | `QRIS_CLIENT_ID`     | unset               | Gateway Merchant ID (`MCH-...`); required together with `QRIS_API_KEY`                                         |

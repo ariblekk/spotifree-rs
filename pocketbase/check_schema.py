@@ -10,7 +10,7 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parent
 names = {
     "users", "saved_tracks", "saved_albums", "saved_artists", "playlists",
-    "playlist_tracks", "history", "devices", "playback", "commands", "lyrics", "lyrics_drafts",
+    "playlist_tracks", "history", "devices", "playback", "commands", "lyrics", "lyrics_drafts", "account_sessions", "account_attempts",
 }
 with tempfile.TemporaryDirectory(prefix="spotifree-pb-") as directory:
     command = [sys.argv[1], "migrate", "up", "--dev=false", "--dir", directory,
@@ -39,6 +39,9 @@ with tempfile.TemporaryDirectory(prefix="spotifree-pb-") as directory:
         for name in names:
             row = collections[name]
             fields = {f["name"]: f for f in json.loads(row["fields"])}
+            if name in {"account_sessions", "account_attempts"}:
+                assert all(row[key] is None for key in ("listRule", "viewRule", "createRule", "updateRule", "deleteRule"))
+                continue
             assert {"created", "updated"} <= fields.keys(), name
             if name == "lyrics_drafts":
                 assert all(row[key] is None for key in ("listRule", "viewRule", "createRule", "updateRule", "deleteRule"))
@@ -55,23 +58,20 @@ with tempfile.TemporaryDirectory(prefix="spotifree-pb-") as directory:
                 assert not fields["file"]["protected"]
                 assert any("UNIQUE INDEX" in i and "(track_id)" in i for i in json.loads(row["indexes"]))
                 continue
-            assert '@request.auth.id != ""' in row["viewRule"], name
+            assert all(row[key] is None for key in ("listRule", "viewRule", "createRule", "updateRule", "deleteRule")), name
             if name == "users":
                 assert not fields["email"]["required"]
                 assert fields["avatar"]["protected"]
                 assert json.loads(row["options"])["passwordAuth"]["identityFields"] == ["username"]
-                assert "verified:changed = false" in row["updateRule"]
+                assert json.loads(row["options"])["authRule"] is None
                 assert any("COLLATE NOCASE" in i for i in json.loads(row["indexes"]))
             else:
                 assert fields["user"]["collectionId"] == collections["users"]["id"]
                 if name in {"playback", "commands"}:
                     assert all(row[key] is None for key in ("createRule", "updateRule", "deleteRule"))
-                else:
-                    assert "user:changed = false" in row["updateRule"]
             if name == "playlist_tracks":
-                assert "playlist.user = @request.auth.id" in row["createRule"]
-                assert "playlist:changed = false" in row["updateRule"]
+                assert fields["playlist"]["collectionId"] == collections["playlists"]["id"]
             if name in {"playback", "commands"}:
                 assert fields["device"]["collectionId"] == collections["devices"]["id"]
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-print("PocketBase schema: 12 collections, lyrics files, ownership rules, indexes and repeat migration OK")
+print("PocketBase schema: 14 collections, private account rules, lyrics files, indexes and repeat migration OK")

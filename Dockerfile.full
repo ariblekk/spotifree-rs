@@ -13,10 +13,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-fund --no-audit
 
 COPY web/ ./
-# PocketBase origin baked into the bundle; the UI calls it from the browser.
-# Leave empty for a UI that talks to a same-host `/api` PocketBase proxy.
-ARG PUBLIC_POCKETBASE_URL=""
-ENV PUBLIC_POCKETBASE_URL=${PUBLIC_POCKETBASE_URL}
+# Browser talks only to Rust; PocketBase settings are runtime backend secrets.
 RUN npm run build
 
 FROM rust:1-alpine AS build

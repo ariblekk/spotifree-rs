@@ -38,7 +38,8 @@ fn setting(key: &str) -> Option<String> {
 
 /// Trusted proxy IPs for X-Forwarded-For parsing (same convention as old accounts).
 pub(super) fn trusted_proxies() -> Vec<std::net::IpAddr> {
-    std::env::var("TRUSTED_PROXIES")
+    std::env::var("TRUSTED_PROXY_IPS")
+        .or_else(|_| std::env::var("TRUSTED_PROXIES"))
         .ok()
         .map(|value| {
             value

@@ -14,10 +14,10 @@
 //! user accounts live in a separately deployed PocketBase.
 //! Use HTTPS and edge rate limits for public hosting.
 
-#[path = "admin.rs"]
-mod admin;
 #[path = "account_bridge.rs"]
 mod account_bridge;
+#[path = "admin.rs"]
+mod admin;
 #[path = "lyrics_storage.rs"]
 mod lyrics_storage;
 #[path = "traffic.rs"]
@@ -444,7 +444,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let csp = hashes.policy()?;
     // Middleware only needs the origin list, not the whole app state.
     let cors = Cors::from(&state.config);
-    let mut app = Router::new()
+    let app = Router::new()
+        .merge(admin::router(local_lyrics))
+        .merge(account_bridge::router(account_bridge::from_env()?))
         .route("/v1/search", get(search))
         .route("/v1/search/suggest", get(search_suggest))
         .route("/v1/charts", get(charts))
@@ -523,14 +525,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Outermost: compresses JSON and static assets when the client asks.
         .layer(CompressionLayer::new())
         .with_state(state.clone());
-    // Merge stateless routers after state is applied.
-    app = app.merge(admin::router(local_lyrics));
-    if let Some(account_store) = account_bridge::from_env() {
-        app = app.merge(account_bridge::router(account_store));
-        println!("account bridge: enabled (PocketBase proxy)");
-    } else {
-        println!("account bridge: disabled (POCKETBASE_URL not set)");
-    }
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("spotifree-rs listening on http://{addr}");
@@ -1710,16 +1704,10 @@ struct CspHashes {
 impl CspHashes {
     fn policy(&self) -> Result<HeaderValue, Box<dyn std::error::Error>> {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        let pocketbase = std::env::var("POCKETBASE_URL")
-            .ok()
-            .map(|value| value.trim().trim_end_matches('/').to_string())
-            .filter(|value| !value.is_empty())
-            .map(|value| format!(" {value}"))
-            .unwrap_or_default();
         let mut policy = String::from(
             "default-src 'self'; img-src 'self' https: data:; font-src 'self'; frame-src https://www.youtube-nocookie.com; base-uri 'none'; form-action 'self'",
         );
-        policy.push_str(&format!("; connect-src 'self'{pocketbase}"));
+        policy.push_str("; connect-src 'self'");
         for (name, hashes) in [("script", &self.script), ("style", &self.style)] {
             policy.push_str(&format!("; {name}-src 'self'"));
             for hash in hashes {
@@ -2139,14 +2127,8 @@ mod tests {
         assert!(cache_control("/v1/genre/x").starts_with("public, max-age=900"));
         assert!(cache_control("/v1/album/x").starts_with("public, max-age=300"));
         assert!(cache_control("/v1/track/x/credits").starts_with("public, max-age=1800"));
-        assert_eq!(
-            cache_control("/v1/track/x/recommendations").starts_with("public, max-age=300"),
-            true
-        );
-        assert_eq!(
-            cache_control("/v1/track/x/related").starts_with("public, max-age=300"),
-            true
-        );
+        assert!(cache_control("/v1/track/x/recommendations").starts_with("public, max-age=300"));
+        assert!(cache_control("/v1/track/x/related").starts_with("public, max-age=300"));
     }
 
     #[test]
