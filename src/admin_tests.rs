@@ -28,96 +28,13 @@ async fn call(
         .await
         .unwrap()
 }
-async fn mock_save(
-    data: Arc<Mutex<Option<(String, String)>>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> StatusCode {
-    assert_eq!(headers["authorization"], "Bearer pb-secret");
-    assert!(
-        headers["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("multipart/form-data; boundary=")
-    );
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("name=\"file\""));
-    assert!(body.contains("abc123"));
-    let (filename, text) = if body.contains("Replacement") {
-        ("new.txt", "Replacement")
-    } else {
-        ("song.lrc", "[00:01.00]Hello\n[00:02.00]World")
-    };
-    *data.lock().unwrap() = Some((filename.into(), text.into()));
-    StatusCode::OK
-}
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL TEST_DATABASE_URL"]
 async fn admin_upload_auth_csrf_replace_delete_and_persistence() {
-    let data = Arc::new(Mutex::new(None::<(String, String)>));
-    let draft = Arc::new(Mutex::new(None::<serde_json::Value>));
-    let mock = Router::new()
-        .route("/api/collections/lyrics_drafts/records", get({
-            let draft = draft.clone(); move |headers: HeaderMap| { let draft = draft.clone(); async move {
-                assert_eq!(headers["authorization"], "Bearer pb-secret");
-                Json(serde_json::json!({"items": draft.lock().unwrap().clone().into_iter().collect::<Vec<_>>()}))
-            }}
-        }).post({
-            let draft = draft.clone(); move |headers: HeaderMap, Json(mut body): Json<serde_json::Value>| { let draft = draft.clone(); async move {
-                assert_eq!(headers["authorization"], "Bearer pb-secret");
-                body["id"] = "draft123".into(); *draft.lock().unwrap() = Some(body);
-                StatusCode::NO_CONTENT
-            }}
-        }))
-        .route("/api/collections/lyrics_drafts/records/draft123", axum::routing::patch({
-            let draft = draft.clone(); move |headers: HeaderMap, Json(mut body): Json<serde_json::Value>| { let draft = draft.clone(); async move {
-                assert_eq!(headers["authorization"], "Bearer pb-secret");
-                body["id"] = "draft123".into(); *draft.lock().unwrap() = Some(body);
-                StatusCode::NO_CONTENT
-            }}
-        }).delete({
-            let draft = draft.clone(); move |headers: HeaderMap| { let draft = draft.clone(); async move {
-                assert_eq!(headers["authorization"], "Bearer pb-secret");
-                *draft.lock().unwrap() = None; StatusCode::NO_CONTENT
-            }}
-        }))
-        .route("/api/collections/_superusers/auth-with-password", post(|| async { Json(serde_json::json!({"token":"pb-secret"})) }))
-        .route("/api/collections/lyrics/records", get({
-            let data = data.clone(); move || { let data = data.clone(); async move {
-                let items = data.lock().unwrap().as_ref().map(|(filename, _)| serde_json::json!({
-                    "id":"record123", "track_id":"abc123", "filename":filename, "file":"lyrics_file.txt"
-                })).into_iter().collect::<Vec<_>>();
-                Json(serde_json::json!({"items":items, "totalPages":1}))
-            }}
-        }).post({ let data = data.clone(); move |headers: HeaderMap, body: axum::body::Bytes| {
-            let data = data.clone(); async move { mock_save(data, headers, body).await }
-        }}))
-        .route("/api/collections/lyrics/records/record123", axum::routing::patch({
-            let data = data.clone(); move |headers: HeaderMap, body: axum::body::Bytes| {
-                let data = data.clone(); async move { mock_save(data, headers, body).await }
-            }
-        }).delete({ let data = data.clone(); move |headers: HeaderMap| { let data = data.clone(); async move {
-            assert_eq!(headers["authorization"], "Bearer pb-secret");
-            *data.lock().unwrap() = None; StatusCode::NO_CONTENT
-        }}}))
-        .route("/api/files/lyrics/record123/lyrics_file.txt", get({
-            let data = data.clone(); move || { let data = data.clone(); async move {
-                data.lock().unwrap().as_ref().unwrap().1.clone()
-            }}
-        }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async {
-        axum::serve(listener, mock).await.unwrap();
-    });
+    let (database, admin, schema) = super::super::postgres::test_pool().await;
     let key = [7u8; 32];
     let store = Arc::new(Store {
-        storage: Some(
-            super::super::lyrics_storage::Storage::new(
-                &base,
-                Some(("pb@example.com".into(), "pb-password".into())),
-            )
-            .unwrap(),
-        ),
+        storage: Some(super::super::lyrics_storage::Storage::new(database.clone())),
         credentials: Some(Credentials {
             key,
             digest: credential_mac(&key, "admin@example.com", "test-password-123456")
@@ -264,7 +181,14 @@ async fn admin_upload_auth_csrf_replace_delete_and_persistence() {
         400
     );
     assert!(
-        draft.lock().unwrap().is_some(),
+        store
+            .storage
+            .as_ref()
+            .unwrap()
+            .draft("abc123")
+            .await
+            .unwrap()
+            .is_some(),
         "failed publish preserves draft"
     );
     assert_eq!(
@@ -305,6 +229,50 @@ async fn admin_upload_auth_csrf_replace_delete_and_persistence() {
         serde_json::from_slice(&to_bytes(response.into_body(), MAX_BODY).await.unwrap()).unwrap();
     assert_eq!(private["draft"], true);
     assert_eq!(private["text"], "Replacement");
+    // A failed draft deletion rolls back publication, preserving both versions.
+    sqlx::raw_sql("CREATE FUNCTION reject_draft_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'simulated delete failure'; END $$; CREATE TRIGGER reject_draft_delete BEFORE DELETE ON lyrics_drafts FOR EACH ROW EXECUTE FUNCTION reject_draft_delete();")
+        .execute(&database).await.unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/admin/api/lyrics/abc123/publish",
+            serde_json::Value::Null,
+            cookie,
+            csrf
+        )
+        .await
+        .status(),
+        500
+    );
+    assert_eq!(
+        store
+            .lyrics("abc123")
+            .await
+            .unwrap()
+            .unwrap()
+            .lyrics
+            .unwrap()
+            .plain
+            .as_deref(),
+        Some("Hello\nWorld")
+    );
+    assert!(
+        store
+            .storage
+            .as_ref()
+            .unwrap()
+            .draft("abc123")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    sqlx::raw_sql(
+        "DROP TRIGGER reject_draft_delete ON lyrics_drafts; DROP FUNCTION reject_draft_delete();",
+    )
+    .execute(&database)
+    .await
+    .unwrap();
     assert_eq!(
         call(
             &app,
@@ -318,7 +286,16 @@ async fn admin_upload_auth_csrf_replace_delete_and_persistence() {
         .status(),
         204
     );
-    assert!(draft.lock().unwrap().is_none());
+    assert!(
+        store
+            .storage
+            .as_ref()
+            .unwrap()
+            .draft("abc123")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         store
             .lyrics("abc123")
@@ -410,8 +387,14 @@ async fn admin_upload_auth_csrf_replace_delete_and_persistence() {
         204
     );
     assert!(store.lyrics("abc123").await.unwrap().is_none());
-    // Broken remote content must not silently fall back to a public provider.
-    *data.lock().unwrap() = Some(("song.lrc".into(), "no timestamps".into()));
+    // Broken stored content must not silently fall back to a public provider.
+    store
+        .storage
+        .as_ref()
+        .unwrap()
+        .save("abc123", "song.lrc", "no timestamps")
+        .await
+        .unwrap();
     assert!(store.lyrics("abc123").await.is_err());
     assert_eq!(
         call(
@@ -463,222 +446,24 @@ async fn admin_upload_auth_csrf_replace_delete_and_persistence() {
         .status(),
         429
     );
-    task.abort();
+    super::super::postgres::close_test_pool(database, admin, &schema).await;
 }
 #[tokio::test]
-async fn storage_errors_are_actionable_and_do_not_leak_upstream_secrets() {
-    use super::super::lyrics_storage::Storage;
-    let statuses = Arc::new(Mutex::new((200u16, 200u16, 200u16)));
-    let mock = Router::new()
-        .route(
-            "/api/collections/_superusers/auth-with-password",
-            post({
-                let statuses = statuses.clone();
-                move || {
-                    let statuses = statuses.clone();
-                    async move {
-                        let status = statuses.lock().unwrap().0;
-                        if status == 200 {
-                            Json(serde_json::json!({"token":"secret-token"})).into_response()
-                        } else {
-                            (
-                                StatusCode::from_u16(status).unwrap(),
-                                "secret-password secret-token",
-                            )
-                                .into_response()
-                        }
-                    }
-                }
-            }),
-        )
-        .route(
-            "/api/collections/lyrics/records",
-            get({
-                let statuses = statuses.clone();
-                move || {
-                    let statuses = statuses.clone();
-                    async move {
-                        let status = statuses.lock().unwrap().1;
-                        if status == 200 {
-                            Json(serde_json::json!({"items":[], "totalPages":0})).into_response()
-                        } else {
-                            (
-                                StatusCode::from_u16(status).unwrap(),
-                                "secret-password secret-token",
-                            )
-                                .into_response()
-                        }
-                    }
-                }
-            })
-            .post({
-                let statuses = statuses.clone();
-                move || {
-                    let statuses = statuses.clone();
-                    async move {
-                        (
-                            StatusCode::from_u16(statuses.lock().unwrap().2).unwrap(),
-                            "secret-password secret-token",
-                        )
-                    }
-                }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async {
-        axum::serve(listener, mock).await.unwrap();
-    });
-    for (configured, credentials, upstream, status, code) in [
-        (
-            false,
-            false,
-            (200, 200, 200),
-            503,
-            "pocketbase_not_configured",
-        ),
-        (
-            true,
-            false,
-            (200, 200, 200),
-            503,
-            "pocketbase_credentials_missing",
-        ),
-        (true, true, (400, 200, 200), 502, "pocketbase_auth_failed"),
-        (true, true, (401, 200, 200), 502, "pocketbase_auth_failed"),
-        (
-            true,
-            true,
-            (200, 404, 200),
-            502,
-            "pocketbase_collection_missing",
-        ),
-        (true, true, (200, 403, 200), 502, "pocketbase_access_denied"),
-        (
-            true,
-            true,
-            (200, 200, 400),
-            422,
-            "pocketbase_upload_rejected",
-        ),
-        (
-            true,
-            true,
-            (200, 200, 413),
-            422,
-            "pocketbase_upload_rejected",
-        ),
-        (true, true, (200, 200, 401), 502, "pocketbase_auth_failed"),
-        (true, true, (200, 200, 409), 409, "lyrics_conflict"),
-        (true, true, (200, 200, 500), 503, "pocketbase_unavailable"),
-        (true, true, (200, 429, 200), 503, "pocketbase_unavailable"),
-    ] {
-        *statuses.lock().unwrap() = upstream;
-        let storage = configured.then(|| {
-            Storage::new(
-                &base,
-                credentials.then(|| ("test@example.com".into(), "secret-password".into())),
-            )
-            .unwrap()
-        });
-        let store = Arc::new(Store {
-            storage,
-            credentials: None,
-            sessions: Mutex::new(HashMap::from([(
-                "test-session".into(),
-                Session {
-                    csrf: "test-csrf".into(),
-                    expires: Instant::now() + SESSION_TTL,
-                },
-            )])),
-            attempts: Mutex::new((Instant::now(), 0)),
-            writes: AsyncMutex::new(()),
-            secure: true,
-        });
-        let app: Router = router(store);
-        let response = call(
-            &app,
-            "PUT",
-            "/admin/api/lyrics/abc123",
-            serde_json::json!({"filename":"song.txt","text":"Hello"}),
-            "spotifree_admin=test-session",
-            "test-csrf",
-        )
-        .await;
-        assert_eq!(response.status().as_u16(), status, "{code}");
-        let bytes = to_bytes(response.into_body(), MAX_BODY).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["code"], code);
-        assert!(!body["error"].as_str().unwrap().is_empty());
-        assert!(!String::from_utf8_lossy(&bytes).contains("secret-"));
-        // No session: storage configuration details must remain private.
-        assert_eq!(
-            call(
-                &app,
-                "PUT",
-                "/admin/api/lyrics/abc123",
-                serde_json::json!({"filename":"song.txt","text":"Hello"}),
-                "",
-                ""
-            )
-            .await
-            .status(),
-            401
-        );
-    }
-    // Public collection works, but admin list needs the missing private drafts collection.
-    *statuses.lock().unwrap() = (200, 200, 200);
-    let store = Arc::new(Store {
-        storage: Some(
-            Storage::new(
-                &base,
-                Some(("test@example.com".into(), "secret-password".into())),
-            )
-            .unwrap(),
-        ),
-        credentials: None,
-        sessions: Mutex::new(HashMap::from([(
-            "test-session".into(),
-            Session {
-                csrf: "test-csrf".into(),
-                expires: Instant::now() + SESSION_TTL,
-            },
-        )])),
-        attempts: Mutex::new((Instant::now(), 0)),
-        writes: AsyncMutex::new(()),
-        secure: true,
-    });
-    assert!(store.storage.as_ref().unwrap().list().await.is_ok());
-    let app: Router = router(store);
-    let response = call(
-        &app,
-        "GET",
-        "/admin/api/lyrics",
-        serde_json::Value::Null,
-        "spotifree_admin=test-session",
-        "",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+async fn storage_errors_do_not_leak_database_secrets() {
+    let error = super::super::lyrics_storage::Error::from(sqlx::Error::Protocol(
+        "secret-password secret-token".into(),
+    ));
+    let response = storage_failure(error);
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = to_bytes(response.into_body(), MAX_BODY).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["code"], "pocketbase_draft_collection_missing");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("update_collections.py")
-    );
+    assert_eq!(body["code"], "database_unavailable");
     assert!(!String::from_utf8_lossy(&bytes).contains("secret-"));
-    task.abort();
-    // A closed listener gives deterministic connection failure, without network access.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let storage = Storage::new(&base, None).unwrap();
     assert_eq!(
-        storage.find("abc123").await.err().unwrap().details().1,
-        "pocketbase_connection_failed"
+        super::super::lyrics_storage::Error::NotConfigured
+            .details()
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
     );
 }
 

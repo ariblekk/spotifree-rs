@@ -311,11 +311,11 @@ export default function AdminPage() {
               <div className="flex flex-wrap items-center justify-between gap-4 border-b pb-5">
                 <div className="flex flex-wrap items-center gap-4"><h2 className="text-xl font-semibold">Lyrics</h2><p className="flex items-center gap-2 text-sm text-primary"><Check className="size-4" aria-hidden="true" />{opened.draft ? "Draft · not published" : "Published on blexsy"}</p><span className="text-xs text-muted-foreground">{/\.lrc$/i.test(opened.filename) ? "Time-synced · LRC" : "Plain text · TXT"}</span></div>
                 {route.edit ? <div className="flex flex-wrap items-center gap-3"><span role="status" className="text-xs text-muted-foreground">{dirty ? "Unsaved changes" : opened.draft ? "Draft saved" : "All changes saved"}</span><Button variant="outline" disabled={busy} onClick={() => navigate("distribute", opened.track_id)}>Cancel</Button><Button type="submit" form="release-lyrics-edit" disabled={busy || !dirty}><Save data-icon="inline-start" />Save draft</Button>{opened.draft && <Button disabled={busy || dirty || !(opened.text ?? "").trim()} onClick={() => void run(() => publishLyrics(opened))}>Publish</Button>}</div> : <div className="flex gap-2"><Button disabled={busy} onClick={() => editEntry(opened)}><Pencil data-icon="inline-start" />Edit</Button>{opened.draft && <Button disabled={busy || !(opened.text ?? "").trim()} onClick={() => void run(() => publishLyrics(opened))}>Publish</Button>}<Button variant="ghost" size="icon" disabled={busy} aria-label={`Delete lyrics for ${opened.track_id}`} onClick={() => void run(async () => {
-                  if (!window.confirm(`Delete uploaded lyrics from PocketBase for ${opened.track_id}? Public providers will be used again.`)) return;
+                  if (!window.confirm(`Delete uploaded lyrics from PostgreSQL for ${opened.track_id}? Public providers will be used again.`)) return;
                   await request(`lyrics/${encodeURIComponent(opened.track_id)}`, "DELETE");
                   setOpened(null); navigate("distribute");
                   if (trackId === opened.track_id) { setText(""); setFilename(""); }
-                  setItems(await request<Entry[]>("lyrics")); setMessage("PocketBase lyrics deleted.");
+                  setItems(await request<Entry[]>("lyrics")); setMessage("PostgreSQL lyrics deleted.");
                 })}><Trash2 /></Button></div>}
               </div>
               {route.edit ? <form id="release-lyrics-edit" onSubmit={event => {
@@ -354,7 +354,7 @@ export default function AdminPage() {
           </section>)}
 
 
-          <footer className="flex flex-wrap justify-between gap-2 border-t pt-5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground"><span>blexsy Studio / Lyrics workspace</span><span>Storage: PocketBase · Source: blexsy</span></footer>
+          <footer className="flex flex-wrap justify-between gap-2 border-t pt-5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground"><span>blexsy Studio / Lyrics workspace</span><span>Storage: PostgreSQL · Source: blexsy</span></footer>
         </main>
       </div>
     </div>

@@ -342,7 +342,7 @@ export default function DocsPage() {
         . Public catalogue endpoints need no application API key or login and
         use a shared anonymous Spotify session. Accounts, saved tracks,
         playlists, history, avatars and playback state use this backend through
-        <code>/v1/auth/*</code> and <code>/v1/me/*</code>. PocketBase stays
+        <code>/v1/auth/*</code> and <code>/v1/me/*</code>. Database access stays
         private.
       </p>
 
@@ -438,14 +438,13 @@ export default function DocsPage() {
           <h3 className="mt-6 font-bold">Register/login response</h3>
           <Code>{AUTH_RESPONSE}</Code>
           <p className="mb-4">
-            Use <code>token</code> as an opaque secret, not a PocketBase JWT.
+            Use <code>token</code> as an opaque secret, not a JWT.
             Send <code>Authorization: Bearer &lt;token&gt;</code> on all account
             requests, including logout. Tokens expire 30 days after login;{" "}
             <code>expires_at</code>
             and profile timestamps are Unix seconds. Maximum 20 active sessions
             per account. There is no refresh-token endpoint: log in again after
-            expiry or revocation. Old PocketBase JWTs are not accepted by this
-            gateway.
+            expiry or revocation. Tokens from another authentication system are not accepted.
           </p>
           <Tabs defaultValue="curl">
             <TabsList>
@@ -587,8 +586,7 @@ export default function DocsPage() {
         </Endpoint>
 
         <Endpoint path="/v1/track/{id}/recommendations">
-          Seeded recommended tracks related to this track (also available at{" "}
-          <code>/v1/track/{"{id}"}/related</code>).
+          Seeded recommended tracks based on this track.
         </Endpoint>
 
         <Endpoint path="/v1/album/{id}">
@@ -618,11 +616,12 @@ export default function DocsPage() {
         </Endpoint>
 
         <Endpoint path="/v1/track/{id}/lyrics">
-          Published lyrics take priority. Otherwise BiniLyrics, lrc.red,
-          BetterLyrics and LyricsPlus run in parallel, in that priority order:
-          prefer word-sync, then line-sync. LRCLIB is the final fallback.
-          Provider results without synced timestamps are discarded; if none match,
-          <code>lyrics</code> is <code>null</code>. Published lyrics stay unchanged.
+          Resolves Spotify metadata, then queries lrc.red, BiniLyrics,
+          BetterLyrics and LyricsPlus in parallel, in that priority order:
+          prefer word-sync, then line-sync. LRCLIB is the final provider fallback.
+          Provider results without synced timestamps are discarded. Published
+          lyrics are used when providers miss; otherwise <code>lyrics</code> is
+          <code>null</code>. Published lyrics stay unchanged.
           Word timings are preserved as enhanced LRC in <code>synced</code>;
           provider results are cached internally for 6 hours. Responses
           are not cached by browsers or shared proxies:
@@ -630,6 +629,42 @@ export default function DocsPage() {
           <code>plain</code>, <code>synced</code> or <code>instrumental</code>.
           A miss is <code>lyrics: null</code>, never an error.
         </Endpoint>
+
+        <Endpoint path="/v1/lyrics">
+          Find synced lyrics using metadata from YouTube radio or any other
+          source. Public, no login or Spotify ID needed. Does not contact Spotify
+          or look up published uploads by title. Same <code>{"{ isrc, lyrics }"}</code>
+          response as track lyrics; <code>isrc</code> echoes the normalized input,
+          or <code>null</code> when omitted. No synced match (including provider
+          outages) returns <code>200</code> with <code>lyrics: null</code>.
+          Results are cached internally for 6 hours; HTTP responses use
+          <code>private, no-store</code>.
+        </Endpoint>
+        <Table>
+          <TableHeader><TableRow><Th>Query</Th><Th>Rules</Th></TableRow></TableHeader>
+          <TableBody>
+            <TableRow><Td><code>title</code></Td><Td>Required song title, not a video ID.</Td></TableRow>
+            <TableRow><Td><code>artist</code></Td><Td>Required recording artist, not a channel name.</Td></TableRow>
+            <TableRow><Td><code>album</code></Td><Td>Optional album name. Text fields are trimmed, nonempty, at most 256 UTF-8 bytes, without control characters.</Td></TableRow>
+            <TableRow><Td><code>duration_secs</code></Td><Td>Optional integer, 1–86400 seconds; not milliseconds. Helps match the recording.</Td></TableRow>
+            <TableRow><Td><code>isrc</code></Td><Td>Optional 12-character ISRC without separators; normalized to uppercase. Enables exact lookup.</Td></TableRow>
+          </TableBody>
+        </Table>
+        <p>Missing, invalid, repeated or unknown query fields return JSON <code>400</code>. Send accurate titles/artists and the right live/remix version; metadata cannot guarantee matching timing.</p>
+        <Code>{`curl --get "${BASE}/v1/lyrics" \\
+  --data-urlencode "title=Halo" \\
+  --data-urlencode "artist=Beyoncé" \\
+  --data-urlencode "duration_secs=262"`}</Code>
+        <Code>{`const query = new URLSearchParams({
+  title: track.title,
+  artist: track.artist,
+  // Convert YouTube milliseconds to whole seconds if needed.
+  duration_secs: String(Math.round(track.duration_ms / 1000)),
+});
+const response = await fetch(\`${BASE}/v1/lyrics?\${query}\`);
+if (!response.ok) throw new Error((await response.json()).error);
+const { lyrics } = await response.json();
+// lyrics === null: no synced match; do not treat it as a request error.`}</Code>
 
         <Endpoint path="/healthz">
           Readiness probe plus cache and session stats. Returns <code>503</code>{" "}
@@ -824,8 +859,15 @@ export default function DocsPage() {
               <TdMono>409</TdMono>
               <TdMono>{ERROR_BODY}</TdMono>
               <Td>
-                Username unavailable, stale playback revision, or state write
-                from a non-owner device
+                Username unavailable or conflicting account write
+              </Td>
+            </TableRow>
+            <TableRow>
+              <TdMono>410</TdMono>
+              <TdMono>{'{"error":"…","code":"remote_playback_deprecated","deprecated":true,"retryable":false}'}</TdMono>
+              <Td>
+                Remote playback removed. Legacy /v1/me/player routes remain;
+                stop polling/retrying and use local playback. Account sync remains available.
               </Td>
             </TableRow>
             <TableRow>
@@ -846,7 +888,7 @@ export default function DocsPage() {
               <TdMono>{ERROR_BODY}</TdMono>
               <Td>
                 Spotify or account storage upstream failed; account gateway
-                errors may require PocketBase hooks/migration installation.
+                errors require checking database connectivity and schema migrations.
                 Details stay in the server log.
               </Td>
             </TableRow>

@@ -10,9 +10,9 @@
 #   PUBLISHED_PORT  host port (default 8080)
 #   ALLOWED_ORIGIN  comma-separated allowed origins (unset = any origin)
 #
-# Accounts, playlists, history, playback state and avatars live in PocketBase
-# deployed separately, not managed by this compose. Set backend POCKETBASE_URL
-# and superuser credentials. Browser only calls this Rust backend.
+# Set DATABASE_URL for separately managed PostgreSQL (accounts, avatars, lyrics,
+# drafts). Without DATABASE_URL, account and storage writes are unavailable.
+# Browser only calls Rust. See postgres/README.md for setup and backups.
 
 services:
   app:
@@ -23,12 +23,10 @@ services:
     stop_grace_period: 15s
     environment:
       PORT: 8080
+      DATABASE_URL: ${DATABASE_URL:-}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_COOKIE_SECURE: ${ADMIN_COOKIE_SECURE:-true}
-      POCKETBASE_URL: ${POCKETBASE_URL:-}
-      POCKETBASE_SUPERUSER_EMAIL: ${POCKETBASE_SUPERUSER_EMAIL:-}
-      POCKETBASE_SUPERUSER_PASSWORD: ${POCKETBASE_SUPERUSER_PASSWORD:-}
       CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
       CLOUDFLARE_ZONE_ID: ${CLOUDFLARE_ZONE_ID:-}
       CLOUDFLARE_ANALYTICS_HOST: ${CLOUDFLARE_ANALYTICS_HOST:-blexsy.blek.my.id}
@@ -58,7 +56,7 @@ services:
       - dokploy-network
 
     # Hardening: no writes to the image, no extra caps, no privilege escalation.
-    # Persistent files live in the separate PocketBase deployment.
+    # Persistent data/files live in PostgreSQL.
     read_only: true
     tmpfs:
       - /tmp:size=16m

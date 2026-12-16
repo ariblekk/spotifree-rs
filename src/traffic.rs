@@ -2,7 +2,7 @@ use super::{App, deny};
 use axum::{
     body::Bytes,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ fn setting(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Trusted proxy IPs for X-Forwarded-For parsing (same convention as old accounts).
+/// Trusted proxy IPs for account rate-limit identity.
 pub(super) fn trusted_proxies() -> Vec<std::net::IpAddr> {
     std::env::var("TRUSTED_PROXY_IPS")
         .or_else(|_| std::env::var("TRUSTED_PROXIES"))
@@ -50,6 +50,36 @@ pub(super) fn trusted_proxies() -> Vec<std::net::IpAddr> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub(super) fn client_ip(
+    headers: &HeaderMap,
+    peer: std::net::IpAddr,
+    trusted: &[std::net::IpAddr],
+) -> String {
+    if !trusted.contains(&peer) {
+        return peer.to_string();
+    }
+    let values: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+    if values.len() != 1 {
+        return peer.to_string();
+    }
+    let Some(chain) = values[0].to_str().ok().and_then(|value| {
+        value
+            .split(',')
+            .map(|ip| ip.trim().parse::<std::net::IpAddr>().ok())
+            .collect::<Option<Vec<_>>>()
+    }) else {
+        return peer.to_string();
+    };
+    let mut current = peer;
+    for address in chain.into_iter().rev() {
+        if !trusted.contains(&current) {
+            break;
+        }
+        current = address;
+    }
+    current.to_string()
 }
 
 async fn fetch() -> Option<Bytes> {
@@ -93,6 +123,17 @@ fn buckets(payload: &Value, start: i64) -> Option<[u64; 24]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_chain_stops_at_first_untrusted_peer() {
+        let proxy = "127.0.0.1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "1.1.1.1, 2.2.2.2".parse().unwrap());
+        assert_eq!(client_ip(&headers, proxy, &[]), "127.0.0.1");
+        assert_eq!(client_ip(&headers, proxy, &[proxy]), "2.2.2.2");
+        headers.insert("x-forwarded-for", "bad, 2.2.2.2".parse().unwrap());
+        assert_eq!(client_ip(&headers, proxy, &[proxy]), "127.0.0.1");
+    }
 
     #[test]
     fn missing_hours_are_zero_but_missing_zone_is_not_zero_traffic() {

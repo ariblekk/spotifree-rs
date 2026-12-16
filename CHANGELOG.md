@@ -9,8 +9,7 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Private `/admin` lyrics dashboard with Spotifree track search, UTF-8 LRC/TXT
   upload/edit/delete, HttpOnly sessions, CSRF protection and login throttling.
-  Files live in a separate PocketBase `lyrics` collection; uploaded lyrics take
-  priority over providers. Backend-only PocketBase credentials authorize writes.
+  Lyrics and drafts live in PostgreSQL; published lyrics take priority over providers.
 - `GET /v1/track/{id}/lyrics` resolves lyrics server-side (lrc.red by ISRC, then
   LRCLIB) and caches them for 6 hours. The UI calls it instead of reaching the
   providers from the browser, so a visitor's IP no longer reaches them.
@@ -20,12 +19,9 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Accounts moved to **PocketBase**. Users, sessions, saved tracks/albums/artists,
-  playlists, history, playback handoff, device presence and avatar uploads are
-  PocketBase collections (`pocketbase/pb_migrations/`), reached by the browser
-  through the PocketBase SDK. The Rust binary serves catalogue, donations and lyrics admin;
-  persistent lyrics files also live in PocketBase. Set `POCKETBASE_URL` and the UI build-time
-  `PUBLIC_POCKETBASE_URL` to the PocketBase origin.
+- Accounts, opaque device sessions, saved items, playlists, history, playback,
+  avatars, lyrics and drafts use **PostgreSQL** through the Rust backend only.
+  Set backend `DATABASE_URL`; versioned SQL migrations run at startup.
 - UI build moved from Vite to Astro (static output). Routes are file-based under
   `web/src/pages/`, each page mounts its React screen as an island, and the
   build-time API variable is now `PUBLIC_API_BASE` instead of `VITE_API_BASE`.
@@ -37,10 +33,13 @@ Versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Deprecated
 
-- Remote command queue endpoints now return `410 Gone`; SSE no longer includes
-  `commands`. Online account-device selection and revision-checked playback handoff
-  remain supported. TWS/Bluetooth/speaker output selection stays client/OS-side.
-  Legacy command tables are retained but no longer used.
+- All `/v1/me/player` and `/v1/me/player/*` routes are retained as static
+  `410 Gone` tombstones with `code: "remote_playback_deprecated"`, `deprecated: true`
+  and `retryable: false`. Remote controls, playback publishing, ownership and
+  handoff are removed. Old clients must stop polling/retrying and use local playback.
+  Tombstones do not query storage or validate sessions; they expose no account data.
+  SSE account sync remains available without playback state. Exports no longer
+  include `player`. Existing playback records are retained, never read or mutated.
 
 ### Removed
 

@@ -264,7 +264,7 @@ export async function cancelDonateQris(id: string): Promise<void> {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
 }
 
-/// `GET /v1/track/{id}/lyrics` — PocketBase uploads first, then lrc.red/LRCLIB.
+/// `GET /v1/track/{id}/lyrics` — Published uploads first, then synced lyrics providers.
 /// Browser never calls lyric storage/providers directly.
 export function fetchLyrics(id: string, signal?: AbortSignal): Promise<Extras> {
   return getJson<Extras>(

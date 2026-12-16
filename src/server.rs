@@ -11,15 +11,17 @@
 //! unset to accept any origin, which is what a native app or `curl` needs anyway.
 //!
 //! Catalogue endpoints are public. Lyrics uploads use a private admin session;
-//! user accounts live in a separately deployed PocketBase.
+//! accounts, avatars, lyrics and drafts use PostgreSQL.
 //! Use HTTPS and edge rate limits for public hosting.
 
-#[path = "account_bridge.rs"]
-mod account_bridge;
+#[path = "accounts.rs"]
+mod accounts;
 #[path = "admin.rs"]
 mod admin;
 #[path = "lyrics_storage.rs"]
 mod lyrics_storage;
+#[path = "postgres.rs"]
+mod postgres;
 #[path = "traffic.rs"]
 mod traffic;
 
@@ -332,6 +334,7 @@ struct App {
     /// Lyrics come from public providers, not Spotify; one client for the pool.
     lyrics: Provider,
     local_lyrics: Arc<admin::Store>,
+    database: Option<sqlx::PgPool>,
     cache: Cache,
     config: Config,
     /// Bills the gateway already settled (`qris_id` → transaction id), so the
@@ -394,7 +397,9 @@ struct ChartParams {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env();
-    let local_lyrics = Arc::new(admin::Store::from_env()?);
+    let database = postgres::from_env().await?;
+    let local_lyrics = Arc::new(admin::Store::from_env_with_database(database.clone())?);
+    let account_routes = accounts::router(database.clone());
 
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port: u16 = std::env::var("PORT")
@@ -408,6 +413,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         session,
         lyrics: Provider::new(),
         local_lyrics: local_lyrics.clone(),
+        database,
         cache: Cache::default(),
         config,
         paid: Mutex::new(HashMap::new()),
@@ -446,7 +452,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cors = Cors::from(&state.config);
     let app = Router::new()
         .merge(admin::router(local_lyrics))
-        .merge(account_bridge::router(account_bridge::from_env()?))
+        .merge(account_routes)
         .route("/v1/search", get(search))
         .route("/v1/search/suggest", get(search_suggest))
         .route("/v1/charts", get(charts))
@@ -456,8 +462,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/track/{id}", get(track_detail))
         .route("/v1/track/{id}/credits", get(track_credits))
         .route("/v1/track/{id}/lyrics", get(track_lyrics))
+        .route("/v1/lyrics", get(metadata_lyrics))
         .route("/v1/track/{id}/recommendations", get(track_recommendations))
-        .route("/v1/track/{id}/related", get(track_recommendations))
         .route("/v1/album/{id}", get(album_detail))
         .route("/v1/artist/{id}", get(artist_detail))
         .route("/v1/artist/{id}/discography", get(artist_discography))
@@ -583,17 +589,18 @@ async fn livez() -> StatusCode {
     StatusCode::OK
 }
 
-/// Liveness plus the state that explains a `502`. `ok` tracks whether a usable
-/// build has been discovered, which is the condition a request cannot work
-/// around; the token is informational because it renews on demand.
+/// Readiness requires a usable catalogue build and reachable configured storage.
+/// Token state is informational because it renews on demand.
 async fn health(State(state): State<Arc<App>>) -> Response {
     let token = state.session.token().await;
     let warm = state.session.is_warm().await;
     let (hits, misses) = state.cache.stats();
     let uptime_secs = state.started_at.elapsed().as_secs();
+    let database_ok = postgres::healthy(state.database.as_ref()).await;
 
     let body = serde_json::json!({
-        "ok": warm,
+        "ok": warm && database_ok,
+        "database_ok": database_ok,
         "warm": warm,
         "uptime_secs": uptime_secs,
         "hashes": state.session.hash_count().await,
@@ -605,7 +612,7 @@ async fn health(State(state): State<Arc<App>>) -> Response {
         "cache_misses": misses,
     });
 
-    let status = if warm {
+    let status = if warm && database_ok {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -732,6 +739,93 @@ async fn track_credits(State(state): State<Arc<App>>, Path(id): Path<String>) ->
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LyricsParams {
+    title: String,
+    artist: String,
+    album: Option<String>,
+    duration_secs: Option<u64>,
+    isrc: Option<String>,
+}
+impl LyricsParams {
+    fn hints(self) -> Result<TrackHints, &'static str> {
+        fn text(value: String) -> Result<String, &'static str> {
+            let value = value.trim();
+            if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+                return Err(
+                    "title, artist and album must be nonempty text up to 256 UTF-8 bytes without control characters",
+                );
+            }
+            Ok(value.to_owned())
+        }
+        let isrc = self.isrc.map(|value| value.trim().to_ascii_uppercase());
+        if let Some(value) = &isrc {
+            let bytes = value.as_bytes();
+            if bytes.len() != 12
+                || !bytes[..2].iter().all(u8::is_ascii_alphabetic)
+                || !bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
+                || !bytes[5..].iter().all(u8::is_ascii_digit)
+            {
+                return Err("isrc must be a 12-character ISRC without separators");
+            }
+        }
+        if self
+            .duration_secs
+            .is_some_and(|duration| !(1..=86400).contains(&duration))
+        {
+            return Err("duration_secs must be an integer from 1 to 86400 seconds");
+        }
+        Ok(TrackHints {
+            title: text(self.title)?,
+            artist: text(self.artist)?,
+            album: self.album.map(text).transpose()?,
+            duration_secs: self.duration_secs,
+            isrc,
+        })
+    }
+}
+
+async fn metadata_lyrics(
+    State(state): State<Arc<App>>,
+    params: Result<Query<LyricsParams>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let hints = match params.map_err(|_| "invalid lyrics query: title and artist are required; optional album, duration_secs and isrc")
+        .and_then(|Query(params)| params.hints()) {
+        Ok(hints) => hints,
+        Err(message) => return deny(StatusCode::BAD_REQUEST, message),
+    };
+    // Tuple encoding prevents collisions between metadata fields and Spotify IDs.
+    let key = format!(
+        "lyrics:metadata:{}",
+        serde_json::to_string(&(
+            &hints.title,
+            &hints.artist,
+            &hints.album,
+            hints.duration_secs,
+            &hints.isrc,
+        ))
+        .expect("metadata tuple is JSON serializable")
+    );
+    let fetched = state
+        .cache
+        .get_or_fetch(key, TTL_LYRICS, async {
+            let lyrics = state.lyrics.lyrics(&hints).await;
+            Some(Bytes::from(
+                serde_json::to_vec(&TrackExtras {
+                    isrc: hints.isrc,
+                    lyrics,
+                })
+                .unwrap_or_default(),
+            ))
+        })
+        .await;
+    match fetched {
+        Some(body) => json_body(body),
+        None => deny(StatusCode::BAD_GATEWAY, "lyrics lookup failed"),
+    }
+}
+
 /// Lyrics for a track, resolved server-side instead of from the browser, so the
 /// provider lookup is cached and a visitor's IP never reaches it.
 ///
@@ -740,18 +834,6 @@ async fn track_credits(State(state): State<Arc<App>>, Path(id): Path<String>) ->
 async fn track_lyrics(State(state): State<Arc<App>>, Path(id): Path<String>) -> Response {
     if !valid_id(&id) {
         return deny(StatusCode::BAD_REQUEST, "invalid track id");
-    }
-
-    match state.local_lyrics.lyrics(&id).await {
-        Ok(Some(lyrics)) => return Json(lyrics).into_response(),
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("PocketBase lyrics read failed: {error}");
-            return deny(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "lyrics storage unavailable",
-            );
-        }
     }
 
     let key = format!("lyrics:{id}");
@@ -792,6 +874,29 @@ async fn track_lyrics(State(state): State<Arc<App>>, Path(id): Path<String>) -> 
             ))
         })
         .await;
+
+    // Provider order: lrc.red → BiniLyrics → BetterLyrics → LyricsPlus → LRCLIB,
+    // then published uploads. Published lyrics only serve tracks no provider covers.
+    let has_provider_lyrics = fetched.as_ref().is_some_and(|body| {
+        serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| value.get("lyrics").cloned())
+            .is_some_and(|lyrics| !lyrics.is_null())
+    });
+
+    if !has_provider_lyrics {
+        match state.local_lyrics.lyrics(&id).await {
+            Ok(Some(lyrics)) => return Json(lyrics).into_response(),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("PostgreSQL lyrics read failed: {error}");
+                return deny(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lyrics storage unavailable",
+                );
+            }
+        }
+    }
 
     match fetched {
         Some(body) => json_body(body),
@@ -1658,7 +1763,7 @@ fn cache_control(path: &str) -> &'static str {
         "private, no-store"
     } else if path.starts_with("/assets/") || path == "/favicon.svg" {
         "public, max-age=31536000, immutable"
-    } else if path == "/healthz" {
+    } else if matches!(path, "/healthz" | "/readyz" | "/livez") {
         "no-store"
     } else if path == "/v1/donate" || path.starts_with("/v1/donate/") {
         // Payment answers are per-visitor and short-lived: never cache them.
@@ -1672,7 +1777,7 @@ fn cache_control(path: &str) -> &'static str {
         "public, max-age=900, stale-while-revalidate=600"
     } else if path.ends_with("/credits") {
         "public, max-age=1800, stale-while-revalidate=300"
-    } else if path.ends_with("/recommendations") || path.ends_with("/related") {
+    } else if path.ends_with("/recommendations") {
         "public, max-age=300, stale-while-revalidate=120"
     } else if path.starts_with("/v1/track/") {
         "public, max-age=120, stale-while-revalidate=60"
@@ -1730,7 +1835,11 @@ async fn add_security_headers(
     let path = request.uri().path().to_string();
     let mut response = next.run(request).await;
 
-    let cache = cache_control(&path);
+    let cache = if response.status().is_client_error() || response.status().is_server_error() {
+        "no-store"
+    } else {
+        cache_control(&path)
+    };
 
     let headers = response.headers_mut();
     headers.insert(
@@ -1752,6 +1861,13 @@ async fn add_security_headers(
 
 /// `/v1/...` that no route matches must be a JSON 404, not the SPA shell.
 fn reject_unknown_api(path: &str) -> Option<Response> {
+    // Removed API aliases must never fall through to static files or the SPA shell.
+    if path
+        .strip_prefix("/v1/track/")
+        .is_some_and(|rest| rest.ends_with("/related"))
+    {
+        return Some(deny(StatusCode::NOT_FOUND, "unknown API path"));
+    }
     // Retired contributor routes must not fall through to stale files or the SPA shell.
     if path == "/dashboard"
         || path.starts_with("/dashboard/")
@@ -1763,13 +1879,14 @@ fn reject_unknown_api(path: &str) -> Option<Response> {
     if let Some(rest) = path.strip_prefix("/v1/") {
         let known = rest == "search"
             || rest == "search/suggest"
+            || rest == "lyrics"
             || rest == "charts"
             || rest == "browse"
             || rest == "donate"
             || rest == "donate/qris"
             || rest.starts_with("donate/qris/")
             || rest == "donate/webhook"
-            || account_bridge::known_path(path)
+            || accounts::known_path(path)
             || [
                 "track/",
                 "album/",
@@ -1871,6 +1988,89 @@ mod tests {
             let kept = keep_types(all_sections(), &parse_types(raw));
             assert_eq!(kept.tracks.len(), 1, "type={raw:?}");
             assert_eq!(kept.playlists.len(), 1, "type={raw:?}");
+        }
+    }
+
+    #[test]
+    fn metadata_lyrics_query_validates_and_normalizes() {
+        fn hints(query: &str) -> Result<TrackHints, String> {
+            let uri = format!("/v1/lyrics?{query}").parse().unwrap();
+            Query::<LyricsParams>::try_from_uri(&uri)
+                .map_err(|error| error.to_string())?
+                .0
+                .hints()
+                .map_err(str::to_owned)
+        }
+        let result = hints(
+            "title=%20Halo%20&artist=Beyonc%C3%A9&album=I+Am&duration_secs=262&isrc=usSM10803825",
+        )
+        .unwrap();
+        assert_eq!(result.title, "Halo");
+        assert_eq!(result.artist, "Beyoncé");
+        assert_eq!(result.album.as_deref(), Some("I Am"));
+        assert_eq!(result.duration_secs, Some(262));
+        assert_eq!(result.isrc.as_deref(), Some("USSM10803825"));
+        assert!(hints("title=Halo&artist=Beyonce").unwrap().isrc.is_none());
+        for query in [
+            "",
+            "title=x",
+            "title=x&artist=",
+            "title=%20&artist=x",
+            "title=x%00&artist=y",
+            "title=x&artist=y&album=",
+            "title=x&artist=y&duration_secs=0",
+            "title=x&artist=y&duration_secs=86401",
+            "title=x&artist=y&duration_secs=1.5",
+            "title=x&artist=y&duration_secs=-1",
+            "title=x&artist=y&isrc=bad",
+            "title=x&artist=y&isrc=12ABC1234567",
+            "title=x&artist=y&video_id=abc",
+            "title=x&title=y&artist=z",
+        ] {
+            assert!(hints(query).is_err(), "{query}");
+        }
+        assert!(hints(&format!("title={}&artist=y", "x".repeat(257))).is_err());
+        assert!(hints(&format!("title=x&artist={}", "é".repeat(129))).is_err());
+        assert!(hints(&format!("title=x&artist=y&album={}", "x".repeat(257))).is_err());
+        assert!(reject_unknown_api("/v1/lyrics").is_none());
+        assert_eq!(cache_control("/v1/lyrics"), "private, no-store");
+    }
+
+    #[tokio::test]
+    async fn endpoint_policy_rejects_removed_alias_and_prevents_error_caching() {
+        use tower::ServiceExt;
+        let csp = CspHashes::default().policy().unwrap();
+        let app = Router::new()
+            .route("/v1/track/abc", get(|| async { StatusCode::BAD_GATEWAY }))
+            .route("/readyz", get(|| async { StatusCode::OK }))
+            .fallback(|| async { StatusCode::OK })
+            .layer(middleware::from_fn(reject_missing_files))
+            .layer(middleware::from_fn_with_state(csp, add_security_headers));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/track/abc/related")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        for path in ["/v1/track/abc", "/readyz"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         }
     }
 
@@ -2128,7 +2328,6 @@ mod tests {
         assert!(cache_control("/v1/album/x").starts_with("public, max-age=300"));
         assert!(cache_control("/v1/track/x/credits").starts_with("public, max-age=1800"));
         assert!(cache_control("/v1/track/x/recommendations").starts_with("public, max-age=300"));
-        assert!(cache_control("/v1/track/x/related").starts_with("public, max-age=300"));
     }
 
     #[test]

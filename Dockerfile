@@ -22,8 +22,9 @@ RUN mkdir -p src/bin && \
     cargo build --release --bin serve
 
 COPY web/public/openapi.json ./web/public/openapi.json
+COPY migrations ./migrations
 COPY src ./src
-RUN touch src/lib.rs src/bin/serve.rs && cargo build --release --bin serve
+RUN touch src/lib.rs src/bin/serve.rs && cargo build --release --bin serve --bin migrate
 
 FROM alpine:3.20
 
@@ -31,6 +32,7 @@ RUN apk add --no-cache ca-certificates && \
     adduser -D -H -u 10001 app
 
 COPY --from=build /app/target/release/serve /usr/local/bin/serve
+COPY --from=build /app/target/release/migrate /usr/local/bin/migrate
 
 USER app
 ENV PORT=8080

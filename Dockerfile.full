@@ -13,7 +13,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-fund --no-audit
 
 COPY web/ ./
-# Browser talks only to Rust; PocketBase settings are runtime backend secrets.
+# Browser talks only to Rust; Database credentials are runtime backend secrets.
 RUN npm run build
 
 FROM rust:1-alpine AS build
@@ -29,14 +29,16 @@ RUN mkdir -p src/bin && \
     cargo build --release --bin serve
 
 COPY web/public/openapi.json ./web/public/openapi.json
+COPY migrations ./migrations
 COPY src ./src
-RUN touch src/lib.rs src/bin/serve.rs && cargo build --release --bin serve
+RUN touch src/lib.rs src/bin/serve.rs && cargo build --release --bin serve --bin migrate
 
 FROM alpine:3.20
 
 RUN apk add --no-cache ca-certificates && \
     adduser -D -H -u 10001 app
 COPY --from=build /app/target/release/serve /usr/local/bin/serve
+COPY --from=build /app/target/release/migrate /usr/local/bin/migrate
 COPY --from=web /web/dist /app/web/dist
 
 USER app

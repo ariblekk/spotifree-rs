@@ -3,7 +3,7 @@
   "info": {
     "title": "spotifree-rs",
     "version": "0.1.0",
-    "description": "Catalogue endpoints are public and need no key. Accounts, saved items, playlists, history, avatars and playback state use this Rust gateway at /v1/auth/* and /v1/me/*. PocketBase is backend-only.\n\nDetail endpoints return Spotify's own payload as-is, so their schemas are left open. Every error is `{\"error\": \"...\"}`: `400` bad params, `404` unknown path, `502` upstream failure.",
+    "description": "Catalogue endpoints are public and need no key. Accounts, saved items, playlists, history, avatars and playback state use this Rust gateway at /v1/auth/* and /v1/me/*. Database access is backend-only.\n\nDetail endpoints return Spotify's own payload as-is, so their schemas are left open. Every error is `{\"error\": \"...\"}`: `400` bad params, `404` unknown path, `502` upstream failure.",
     "license": {
       "name": "MIT"
     }
@@ -29,7 +29,7 @@
     },
     {
       "name": "accounts",
-      "description": "Backend-only account gateway with private PocketBase storage; no Spotify token involved"
+      "description": "Backend-only account gateway with private PostgreSQL storage; no Spotify token involved"
     }
   ],
   "paths": {
@@ -368,7 +368,7 @@
           "catalogue"
         ],
         "summary": "Lyrics for a track",
-        "description": "Published lyrics take priority (source: blexsy, isrc: null). If absent, query BiniLyrics, lrc.red, BetterLyrics and LyricsPlus concurrently in that priority order: prefer word-sync, then line-sync. LRCLIB is the final fallback. Unsynced provider results (including plain-only and instrumental records) are discarded; no synced match returns lyrics: null. Published lyrics stay unchanged. TTML and structured word timings are converted to enhanced LRC in the existing synced field. Provider results are cached internally for 6 hours. HTTP responses use private, no-store. A provider miss is lyrics: null. PocketBase storage failures return 500 rather than silently using stale lyrics.",
+        "description": "Resolves Spotify metadata, then queries lrc.red, BiniLyrics, BetterLyrics and LyricsPlus concurrently in that priority order: prefer word-sync, then line-sync. LRCLIB is the final provider fallback. Unsynced provider results are discarded. Published lyrics (source: blexsy, isrc: null) are used only when providers miss. No match returns lyrics: null. Published lyrics stay unchanged. Word timings are preserved as enhanced LRC in synced. Provider results are cached internally for 6 hours; HTTP responses use private, no-store. Storage failures return 500.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Id"
@@ -418,31 +418,6 @@
           "catalogue"
         ],
         "summary": "Recommended tracks",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Id"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Recommendation payload",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/track/{id}/related": {
-      "get": {
-        "tags": [
-          "catalogue"
-        ],
-        "summary": "Alias of `/recommendations`",
         "parameters": [
           {
             "$ref": "#/components/parameters/Id"
@@ -781,7 +756,7 @@
           "ops"
         ],
         "summary": "Readiness: same payload as `/healthz`",
-        "description": "`503` until a usable web-player build is discovered.",
+        "description": "Readiness: 503 until a usable web-player build is discovered or while a configured PostgreSQL database is unavailable. Database probe has a two-second timeout. An intentionally unconfigured database allows catalogue-only readiness. Use /livez for process liveness.",
         "responses": {
           "200": {
             "description": "Ready",
@@ -794,7 +769,7 @@
             }
           },
           "503": {
-            "description": "Not ready",
+            "description": "Catalogue not ready or configured database unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -824,7 +799,7 @@
             }
           },
           "503": {
-            "description": "No usable build discovered yet",
+            "description": "Catalogue not ready or configured database unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -833,7 +808,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Readiness: 503 until a usable web-player build is discovered or while a configured PostgreSQL database is unavailable. Database probe has a two-second timeout. An intentionally unconfigured database allows catalogue-only readiness. Use /livez for process liveness."
       }
     },
     "/v1/auth/register": {
@@ -842,7 +818,7 @@
           "accounts"
         ],
         "summary": "Create an app account and device session",
-        "description": "App accounts are independent of Spotify. Returns profile plus an opaque bearer session, just like login. Username is case-insensitive; password must be 8-128 UTF-8 bytes. Send device_name (defaults to Web if omitted). Never call PocketBase directly.",
+        "description": "App accounts are independent of Spotify. Returns profile plus an opaque bearer session, just like login. Username is case-insensitive; password must be 8-128 UTF-8 bytes. Send device_name (defaults to Web if omitted). Never access database storage directly.",
         "requestBody": {
           "required": true,
           "content": {
@@ -916,7 +892,7 @@
           "accounts"
         ],
         "summary": "Start a device session",
-        "description": "Each login creates its own opaque bearer token and device session, at most 20 per account. Tokens expire 30 days after login; expires_at uses Unix seconds. Send Authorization: Bearer <token> on /v1/me/* and logout. No refresh endpoint: log in again after expiry/revocation. Unknown username and wrong password return 401. This token is an opaque account session, not a PocketBase JWT. Login allows 10 attempts per normalized username/minute and shares 30 attempts per IP/minute across authentication operations; obey Retry-After on 429.",
+        "description": "Each login creates its own opaque bearer token and device session, at most 20 per account. Tokens expire 30 days after login; expires_at uses Unix seconds. Send Authorization: Bearer <token> on /v1/me/* and logout. No refresh endpoint: log in again after expiry/revocation. Unknown username and wrong password return 401. This token is an opaque account session, not a JWT. Login allows 10 attempts per normalized username/minute and shares 30 attempts per IP/minute across authentication operations; obey Retry-After on 429.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1877,61 +1853,94 @@
     },
     "/v1/me/player": {
       "get": {
-        "tags": [
-          "accounts"
-        ],
-        "summary": "Playback state",
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
+        "tags": ["accounts"],
+        "summary": "Retired playback state",
+        "deprecated": true,
+        "description": "Static tombstone for all methods; no session or storage access. Stop polling and use local playback.",
+        "security": [],
         "responses": {
-          "200": {
-            "description": "State plus revision and server time",
+          "410": {
+            "description": "Remote playback permanently removed. Do not retry.",
+            "headers": {
+              "Cache-Control": {"schema": {"type": "string", "const": "private, no-store"}}
+            },
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
-                }
+                  "type": "object",
+                  "required": ["error", "code", "deprecated", "retryable"],
+                  "properties": {
+                    "error": {"type": "string"},
+                    "code": {"const": "remote_playback_deprecated"},
+                    "deprecated": {"const": true},
+                    "retryable": {"const": false}
+                  }
+                },
+                "example": {"error": "Remote playback has been removed. Update your app and use local playback.", "code": "remote_playback_deprecated", "deprecated": true, "retryable": false}
               }
             }
           }
         }
       },
       "put": {
-        "tags": [
-          "accounts"
-        ],
-        "summary": "Publish playback state",
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/Ok"
-          }
-        }
+        "tags": ["accounts"],
+        "summary": "Retired playback publishing",
+        "deprecated": true,
+        "security": [],
+        "responses": {"410": {"$ref": "#/paths/~1v1~1me~1player/get/responses/410"}}
       }
     },
     "/v1/me/player/device": {
       "put": {
-        "tags": [
-          "accounts"
-        ],
-        "summary": "Claim playback ownership for this device",
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/Ok"
-          }
-        }
+        "tags": ["accounts"],
+        "summary": "Retired playback handoff",
+        "deprecated": true,
+        "security": [],
+        "responses": {"410": {"$ref": "#/paths/~1v1~1me~1player/get/responses/410"}}
+      }
+    },
+    "/v1/me/player/playing": {
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Retired remote transport",
+        "deprecated": true,
+        "security": [],
+        "responses": {"410": {"$ref": "#/paths/~1v1~1me~1player/get/responses/410"}}
+      }
+    },
+    "/v1/me/player/selection": {
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Retired remote selection",
+        "deprecated": true,
+        "security": [],
+        "responses": {"410": {"$ref": "#/paths/~1v1~1me~1player/get/responses/410"}}
+      }
+    },
+    "/v1/me/player/remote": {
+      "put": {
+        "tags": ["accounts"],
+        "summary": "Retired remote queue and radio",
+        "deprecated": true,
+        "security": [],
+        "responses": {"410": {"$ref": "#/paths/~1v1~1me~1player/get/responses/410"}}
+      }
+    },
+    "/v1/me/player/commands": {
+      "get": {
+        "tags": ["accounts"],
+        "summary": "Retired remote commands",
+        "description": "All legacy command subpaths and methods return the same 410 tombstone.",
+        "deprecated": true,
+        "security": [],
+        "responses": {"410": {"$ref": "#/paths/~1v1~1me~1player/get/responses/410"}}
+      },
+      "post": {
+        "tags": ["accounts"],
+        "summary": "Retired command publishing",
+        "deprecated": true,
+        "security": [],
+        "responses": {"410": {"$ref": "#/paths/~1v1~1me~1player/get/responses/410"}}
       }
     },
     "/v1/me/events": {
@@ -1940,7 +1949,7 @@
           "accounts"
         ],
         "summary": "Server-sent events for account changes",
-        "description": "Returns authenticated sync snapshot as SSE, then closes with retry: 3000. Reconnect after that interval or poll /v1/me/player. No event replay or long-lived change stream.",
+        "description": "Returns authenticated account sync notification containing user_id as SSE, then closes with retry: 3000. Reconnect after that interval and refresh account/library data. No playback state, event replay, or long-lived change stream. /v1/me/player routes are retired; do not poll them.",
         "security": [
           {
             "bearer": []
@@ -1966,7 +1975,7 @@
           "accounts"
         ],
         "summary": "Upload an avatar through the backend",
-        "description": "Raw PNG/JPEG/WebP up to 2 MiB. Uses private PocketBase file storage. Validation is magic bytes plus MIME/size, not image re-encoding.",
+        "description": "Raw PNG/JPEG/WebP up to 2 MiB. Stored privately in PostgreSQL. Validation is magic bytes plus MIME/size, not image re-encoding.",
         "security": [
           {
             "bearer": []
@@ -2002,6 +2011,117 @@
         "responses": {
           "200": {
             "$ref": "#/components/responses/Ok"
+          }
+        }
+      }
+    },
+    "/v1/lyrics": {
+      "get": {
+        "tags": [
+          "catalogue"
+        ],
+        "summary": "Synced lyrics by metadata (YouTube radio and other sources)",
+        "description": "Public, no bearer token or Spotify ID required. Does not contact Spotify or search published uploads by title. Uses the same synced-only providers as track lyrics; prefers word-sync then line-sync, LRCLIB last. Plain-only and instrumental provider results are discarded. Returns the same {isrc, lyrics} envelope: isrc echoes the supplied uppercase ISRC or null, not an inferred identifier. No synced match, including provider failures, returns 200 with lyrics: null. Results cached internally for 6 hours; HTTP responses use private, no-store. Query keys must be unique and known; invalid input returns JSON 400. Send recording title/artist, not YouTube video ID/channel; keep live/remix version accurate. Duration is seconds, not milliseconds.",
+        "parameters": [
+          {
+            "name": "title",
+            "in": "query",
+            "required": true,
+            "description": "Recording title. Trimmed, nonempty, at most 256 UTF-8 bytes (byte limit enforced separately), without control characters.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Trimmed, nonempty, at most 256 UTF-8 bytes (byte limit enforced separately), without control characters."
+            },
+            "example": "Halo"
+          },
+          {
+            "name": "artist",
+            "in": "query",
+            "required": true,
+            "description": "Recording artist, not channel name. Trimmed, nonempty, at most 256 UTF-8 bytes (byte limit enforced separately), without control characters.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Trimmed, nonempty, at most 256 UTF-8 bytes (byte limit enforced separately), without control characters."
+            },
+            "example": "Beyoncé"
+          },
+          {
+            "name": "album",
+            "in": "query",
+            "required": false,
+            "description": "Optional album. Trimmed, nonempty, at most 256 UTF-8 bytes (byte limit enforced separately), without control characters.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Trimmed, nonempty, at most 256 UTF-8 bytes (byte limit enforced separately), without control characters."
+            },
+            "example": "I Am... Sasha Fierce"
+          },
+          {
+            "name": "duration_secs",
+            "in": "query",
+            "required": false,
+            "description": "Recording duration in whole seconds; helps match versions.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400
+            },
+            "example": 262
+          },
+          {
+            "name": "isrc",
+            "in": "query",
+            "required": false,
+            "description": "ISRC without separators; trimmed and normalized to uppercase for exact provider lookup.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z]{2}[A-Za-z0-9]{3}[0-9]{7}$",
+              "minLength": 12,
+              "maxLength": 12
+            },
+            "example": "USSM10803825"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Track extras; lyrics is null when no synced provider match is available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "isrc": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "lyrics": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/Lyrics"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
           }
         }
       }
@@ -2202,6 +2322,10 @@
           },
           "cache_misses": {
             "type": "integer"
+          },
+          "database_ok": {
+            "type": "boolean",
+            "description": "True when PostgreSQL is reachable, or intentionally not configured for catalogue-only use."
           }
         }
       },
@@ -2276,7 +2400,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Opaque account token from /v1/auth/register or /v1/auth/login. Send Authorization: Bearer <token>. Expires after 30 days; log in again after expiry/revocation. Not a PocketBase JWT. Never put it in a URL or log."
+        "description": "Opaque account token from /v1/auth/register or /v1/auth/login. Send Authorization: Bearer <token>. Expires after 30 days; log in again after expiry/revocation. Not a JWT. Never put it in a URL or log."
       }
     }
   }

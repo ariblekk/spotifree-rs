@@ -3,7 +3,7 @@
 //! Spotify's own lyrics endpoint (`color-lyrics/v2`) answers `400` to anonymous
 //! server-side callers, so lyrics come from public, keyless sources:
 //!
-//! BiniLyrics, lrc.red, BetterLyrics and LyricsPlus run concurrently, in that
+//! lrc.red, BiniLyrics, BetterLyrics and LyricsPlus run concurrently, in that
 //! priority order: prefer word-sync, then line-sync. LRCLIB remains the fallback.
 //! Provider results without valid synced lyrics are discarded.
 //! TTML and structured word timings are normalized to enhanced LRC, preserving
@@ -168,15 +168,15 @@ impl Provider {
 
     /// Four bounded parallel lookups; quality first, provider order breaks ties.
     pub async fn lyrics(&self, hints: &TrackHints) -> Option<Lyrics> {
-        let (bini, red, better, plus) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(10), self.bini(hints)),
+        let (red, bini, better, plus) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(10), self.lrc_red(hints)),
+            tokio::time::timeout(Duration::from_secs(10), self.bini(hints)),
             tokio::time::timeout(Duration::from_secs(10), self.better(hints)),
             tokio::time::timeout(Duration::from_secs(10), self.lyrics_plus(hints)),
         );
         let results = [
-            bini.ok().flatten(),
             red.ok().flatten(),
+            bini.ok().flatten(),
             better.ok().flatten(),
             plus.ok().flatten(),
         ];
@@ -848,9 +848,9 @@ mod tests {
             ..Default::default()
         };
         let provider = Provider::new();
-        let (bini, red, better, plus) = tokio::join!(
-            provider.bini(&hints),
+        let (red, bini, better, plus) = tokio::join!(
             provider.lrc_red(&hints),
+            provider.bini(&hints),
             provider.better(&hints),
             provider.lyrics_plus(&hints)
         );

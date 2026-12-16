@@ -81,7 +81,9 @@ fn credential_mac(key: &[u8], email: &str, password: &str) -> HmacSha256 {
     mac
 }
 impl Store {
-    pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn from_env_with_database(
+        database: Option<sqlx::PgPool>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let email = std::env::var("ADMIN_EMAIL").unwrap_or_default();
         let password = std::env::var("ADMIN_PASSWORD").unwrap_or_default();
         let credentials = if email.is_empty() && password.is_empty() {
@@ -110,7 +112,7 @@ impl Store {
             Ok("true") | Err(_) => true,
             _ => return Err("ADMIN_COOKIE_SECURE must be true or false".into()),
         };
-        let storage = super::lyrics_storage::Storage::from_env()?;
+        let storage = database.map(super::lyrics_storage::Storage::new);
         Ok(Self {
             storage,
             credentials,
@@ -149,6 +151,9 @@ impl Store {
         Some(session.csrf.clone())
     }
     async fn entry(&self, id: &str) -> Result<Option<Entry>, super::lyrics_storage::Error> {
+        if !valid_id(id) {
+            return Err(super::lyrics_storage::Error::InvalidFile);
+        }
         let Some(storage) = &self.storage else {
             return Ok(None);
         };
@@ -178,7 +183,7 @@ impl Store {
         }))
     }
 }
-fn parse(filename: &str, text: &str) -> Result<Lyrics, &'static str> {
+pub(super) fn parse(filename: &str, text: &str) -> Result<Lyrics, &'static str> {
     if filename.is_empty()
         || filename.len() > 120
         || filename
@@ -462,25 +467,10 @@ async fn publish(
     let Some(storage) = &store.storage else {
         return storage_failure(super::lyrics_storage::Error::NotConfigured);
     };
-    let draft = match storage.draft(&id).await {
-        Ok(Some(item)) => item,
-        Ok(None) => return deny(StatusCode::NOT_FOUND, "draft not found"),
-        Err(error) => return storage_failure(error),
-    };
-    if let Err(message) = parse(&draft.filename, &draft.text) {
-        return deny(StatusCode::BAD_REQUEST, message);
+    match storage.publish(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => storage_failure(error),
     }
-    if let Err(error) = storage.save(&id, &draft.filename, &draft.text).await {
-        return storage_failure(error);
-    }
-    if let Err(error) = storage.delete_draft(&id).await {
-        eprintln!("published lyrics but draft cleanup failed: {error}");
-        return deny(
-            StatusCode::BAD_GATEWAY,
-            "Lyrics published, but draft cleanup failed. Retry Publish to finish.",
-        );
-    }
-    StatusCode::NO_CONTENT.into_response()
 }
 async fn remove(
     State(store): State<Arc<Store>>,

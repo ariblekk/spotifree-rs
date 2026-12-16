@@ -74,6 +74,14 @@ When serving the UI from Rust, deploy the whole `web/dist` (including the genera
 
 With Docker: `docker compose up -d --build` (http://localhost:8080).
 
+### PostgreSQL storage
+
+Set backend-only `DATABASE_URL` for accounts, device sessions, avatars, lyrics
+and drafts. Existing auth/account API contracts stay unchanged. PostgreSQL is the
+only persistent storage; without it, account and dashboard writes return 503.
+SQL migrations run at startup; `cargo run --bin migrate` initializes schema offline.
+See [PostgreSQL setup and checks](postgres/README.md).
+
 ### Hosting the UI separately
 
 `Dockerfile` builds the API only; `Dockerfile.full` bundles the UI too. To host
@@ -125,23 +133,61 @@ Vercel HTML `404`. Never place backend credentials in Vercel's public variables.
 Detail endpoints return Spotify's object as-is. Failed upstream calls answer
 `502`, bad params `400`, unknown `/v1/*` paths `404` — all as `{"error": "..."}`.
 
+## Lyrics by metadata
+
+YouTube radio and other clients can request lyrics without a Spotify ID:
+
+```sh
+curl --get "http://localhost:8080/v1/lyrics" \
+  --data-urlencode "title=Halo" \
+  --data-urlencode "artist=Beyoncé" \
+  --data-urlencode "duration_secs=262"
+```
+
+`title` and `artist` are required; `album`, `duration_secs` (whole seconds,
+1–86400) and `isrc` (12 characters, no separators) are optional. Text is trimmed,
+nonempty, at most 256 UTF-8 bytes per field, with no control characters. Invalid,
+duplicate or unknown query fields return JSON 400. Use song/artist metadata, not
+video IDs or channel names. No login, Spotify lookup or database lookup required.
+
+Response stays `{ "isrc": null, "lyrics": ... }`; `isrc` echoes normalized input
+when supplied. Providers return synced lyrics only; a miss or provider outage is
+200 with `lyrics: null`. Results are cached internally for 6 hours; HTTP responses
+use `private, no-store`. This endpoint does not search published uploads by title;
+use `GET /v1/track/{id}/lyrics` for Spotify IDs and their published fallback.
+See `/docs` and `/openapi.json` for query rules and client examples.
+
+## Endpoint policy
+
+Canonical routes are `GET /v1/track/{id}/recommendations`,
+`PATCH /v1/me/password`, and `PUT /v1/me/avatar`. The removed `/related` route
+returns JSON 404; POST password/avatar aliases are no longer supported (405 for
+authenticated requests). Update clients to use the canonical routes.
+`/healthz` and `/readyz` are supported readiness aliases;
+`/livez` is process liveness. Readiness also probes configured PostgreSQL with a
+2-second timeout. Use `/livez` for restart checks, `/readyz` for routing traffic.
+Error responses and all health probes use `Cache-Control: no-store`.
+
 ## Configuration
 
 Catalogue endpoints are public: no application API key or login required.
 Protect public deployments at the edge (Cloudflare rate limiting / WAF) or on a
 private network. Accounts, saved tracks/albums/artists, playlists, history,
-playback/device state and avatars live in **PocketBase**, accessed only through the
-Rust backend. Frontend uses one API base, with no PocketBase SDK or public storage URL.
-Legacy `/v1/auth/*` and `/v1/me/*` paths remain available. Install account gateway
-hooks/migration as described in [pocketbase/README.md](pocketbase/README.md).
-Clients use gateway bearer sessions; existing accounts must log in again.
+device sessions and avatars live in **PostgreSQL**, accessed only through the
+Rust backend. Clients use one API base and opaque bearer sessions at `/v1/auth/*`
+and `/v1/me/*`; they never connect to the database directly.
 Account/profile UI is not mounted in this web app; those endpoints remain available to clients.
+Remote playback is removed. `/v1/me/player` and all its subpaths remain as
+`410 Gone` responses with `code: "remote_playback_deprecated"` and `retryable: false`.
+Clients must stop remote polling/retries and use local playback. Account/library
+SSE remains supported without playback state. Legacy playback records are retained
+but never read or changed; no database cleanup migration is required.
 
 | Variable             | Default             | Effect                                                                                                       |
 | -------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `ALLOWED_ORIGIN`     | unset = any         | Comma-separated UI origins allowed to call the API cross-site (also enables CORS + preflight)                  |
 | `BIND`               | `0.0.0.0`           | Listen address; use `127.0.0.1` for local-only                                                                |
-| `POCKETBASE_URL`     | unset               | Backend-only PocketBase URL; remote URLs require HTTPS    |
+| `DATABASE_URL`       | unset               | Backend-only PostgreSQL connection URL; enables accounts and persistent lyrics |
 | `FRONTEND_DIR`       | `web/dist`          | Directory holding the built frontend (unused when it is not present)                                          |
 | `QRIS_BASE_URL`      | unset               | Payment gateway base URL, e.g. `https://qris.blek.my.id`                                                       |
 | `QRIS_CLIENT_ID`     | unset               | Gateway Merchant ID (`MCH-...`); required together with `QRIS_API_KEY`                                         |
@@ -150,11 +196,11 @@ Account/profile UI is not mounted in this web app; those endpoints remain availa
 Every response gets `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy:
 no-referrer` and a restrictive CSP; upstream error bodies are never returned.
 
-## Lyrics dashboard (PocketBase storage)
+## Lyrics dashboard (PostgreSQL storage)
 
 Open `/admin` on the frontend. Public pages still have no user login/register panel.
 Set `ADMIN_EMAIL` and a unique `ADMIN_PASSWORD` (16–256 bytes) in the backend environment;
-both blank disables admin login. These are separate from PocketBase superuser credentials.
+both blank disables admin login. These credentials are separate from account passwords.
 Never use a `PUBLIC_` prefix for secrets. Rust reads process environment, not `.env`
 automatically; Docker Compose loads the root `.env` and passes these variables.
 
@@ -169,23 +215,13 @@ Word timings use enhanced LRC in `synced`.
 Lyrics responses use
 `private, no-store`. Remove Cloudflare cache overrides for lyrics and purge old responses.
 
-Apply the `lyrics` collection to the separately deployed PocketBase first (see
-[`pocketbase/README.md`](pocketbase/README.md)). Set `POCKETBASE_URL` in backend env;
-set `POCKETBASE_SUPERUSER_EMAIL` and `POCKETBASE_SUPERUSER_PASSWORD` for writes.
-These credentials stay in the backend, never in `web/.env` or the browser bundle.
-Use HTTPS for remote PocketBase. Public reads need no login; collection writes remain
-superuser-only. Authenticated admin failures return actionable `error` and `code` fields:
-missing configuration/credentials (503), upstream authentication/collection/access/connection
-failures (502), rejected upload (422), conflict (409), timeout (504), or unavailable/rate-limited
-PocketBase (503). Dashboard displays the message; backend logs the safe code/message.
-Passwords, tokens, upstream response bodies and connection URLs are not included. A configured but unavailable collection/file returns 500, not a silent
-provider fallback. With no `POCKETBASE_URL`, uploads are disabled and providers still work.
-
-Files use the collection's `file` field: PocketBase stores them in `pb_data/storage`
-by default, or its configured S3 bucket. Back up PocketBase data/storage, not the Rust
-container. No app lyrics volume is required. Existing `data/lyrics` or `lyrics-data`
-files are not migrated or deleted automatically: back them up and re-upload through
-`/admin` before removing old storage.
+Set backend `DATABASE_URL`; credentials never reach `web/.env` or the browser.
+Published lyrics and private drafts are separate PostgreSQL tables. Draft save
+never publishes. Authenticated storage failures return `error` and `code` fields:
+missing configuration (503), database failure (500), or invalid stored lyrics (500).
+A configured but broken stored file returns an error, not a silent provider fallback.
+Without `DATABASE_URL`, uploads are disabled and public providers still work.
+Back up PostgreSQL with `pg_dump`; avatars, lyrics and drafts are included.
 
 Admin sessions use HttpOnly, SameSite=Strict cookies, CSRF tokens and an 8-hour expiry;
 restarting the backend or changing credentials invalidates sessions. Login is limited to
@@ -196,9 +232,7 @@ If the frontend is hosted separately, route `/admin/api/*` to the backend on the
 origin (cookies are intentionally same-origin); do not point admin calls at `PUBLIC_API_BASE`.
 
 Lyrics are managed only through `/admin`; user accounts cannot upload or review lyrics.
-The contributor dashboard and submission endpoints are removed. Existing PocketBase
-accounts, playlists, published lyrics and any previously installed `lyric_submissions`
-records/files are left untouched; no collection deletion or rollback is required.
+The contributor dashboard and submission endpoints are removed.
 
 ## Performance
 
@@ -233,8 +267,7 @@ For an existing deployment:
 5. Request `/v1/donate` twice through the public hostname. Both responses must
    carry `Cache-Control: no-store`, no `Age` header, and no `CF-Cache-Status:
    HIT`, `STALE`, `UPDATING`, or `REVALIDATED`. A `DYNAMIC` or `BYPASS` cache
-   status is acceptable. PocketBase is served from its own hostname; keep private
-   responses out of the shared cache there too.
+   status is acceptable. Keep account and dashboard responses out of shared caches too.
 
 | Rule             | Expression                                                                                                                                                                                                                                                                                                                                                                                                                                           | Cache    | Edge TTL                |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------------------- |
